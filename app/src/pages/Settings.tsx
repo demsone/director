@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { useApp } from '../store';
-import { api, formatBytes, type StorageInfo } from '../api';
+import { api, formatBytes, formatDate, type AgentToken, type ShopInfo, type StorageInfo } from '../api';
 import { TopBar, Header } from '../components/Shell';
 import { Select, type Option } from '../components/Select';
 import { Icon } from '../components/Icon';
@@ -10,6 +10,7 @@ const SECTIONS = [
   { id: 'models', label: 'Model' },
   { id: 'personalisation', label: 'Personalisation' },
   { id: 'appearance', label: 'Appearance' },
+  { id: 'contact-sheets', label: 'Contact Sheets' },
   { id: 'prompts', label: 'Prompts' },
   { id: 'storage', label: 'Storage' },
   { id: 'keyboard', label: 'Keyboard' },
@@ -65,6 +66,7 @@ export default function Settings() {
           {section === 'models' && <ModelsSection />}
           {section === 'personalisation' && <PersonalisationSection />}
           {section === 'appearance' && <AppearanceSection />}
+          {section === 'contact-sheets' && <ContactSheetsSection />}
           {section === 'storage' && <StorageSection />}
           {section === 'keyboard' && <KeyboardSection />}
         </div>
@@ -257,5 +259,170 @@ function KeyboardSection() {
         </div>
       ))}
     </Section>
+  );
+}
+
+// Shown to the user; the server listens on 127.0.0.1:4747 behind the director.localhost proxy.
+const MCP_URL = 'http://director.localhost/mcp';
+
+function ContactSheetsSection() {
+  const { settings, updateSettings } = useApp();
+  const [shop, setShop] = useState<ShopInfo | null>(null);
+  const [brief, setBrief] = useState(settings?.shopBrief || '');
+  const [tokens, setTokens] = useState<AgentToken[]>([]);
+  const [name, setName] = useState('');
+  const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
+  const [copied, setCopied] = useState('');
+  const [error, setError] = useState('');
+  const [history, setHistory] = useState<{ notes: number; photos: number } | null>(null);
+  const [importMsg, setImportMsg] = useState('');
+
+  const loadShop = () => api.get<ShopInfo>('/api/shop').then(setShop);
+  const loadTokens = () => api.get<AgentToken[]>('/api/agents').then(setTokens);
+  const loadHistory = () => api.get<{ notes: number; photos: number }>('/api/history/count').then(setHistory);
+  useEffect(() => { loadShop(); loadTokens(); loadHistory(); }, [settings?.shopFolder, settings?.shopContextFile]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (settings) setBrief(settings.shopBrief); }, [settings?.shopBrief]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!settings) return null;
+
+  const pickFolder = async (prompt: string) => (await api.post<{ path: string | null }>('/api/folders/pick', { prompt })).path;
+  const chooseShop = async () => { const p = await pickFolder('Choose the shop folder (the one that contains Collections)'); if (p) updateSettings({ shopFolder: p }); };
+  const copy = (key: string, value: string) => { navigator.clipboard.writeText(value); setCopied(key); setTimeout(() => setCopied(''), 1600); };
+
+  const addToken = async () => {
+    setError('');
+    try {
+      const t = await api.post<{ name: string; token: string }>('/api/agents', { name: name.trim() });
+      setCreated(t);
+      setName('');
+      loadTokens();
+    } catch (e) { setError((e as Error).message); }
+  };
+  const revoke = async (t: AgentToken) => {
+    if (!window.confirm(`Revoke the token for ${t.name}? That agent loses access to Director straight away.`)) return;
+    await api.del(`/api/agents/${t.id}`);
+    loadTokens();
+  };
+  const importHistory = async () => {
+    const file = settings.shopFolder ? `${settings.shopFolder}/Reference/Review-History/review-history.json` : '';
+    const path = window.prompt('Path to review-history.json', file);
+    if (!path) return;
+    try {
+      const r = await api.post<{ added: number }>('/api/history/import', { path });
+      setImportMsg(r.added ? `Imported ${r.added} notes.` : 'Nothing new to import.');
+      loadHistory();
+    } catch (e) { setImportMsg((e as Error).message); }
+  };
+
+  const tokenValue = created?.token || '<token>';
+  const claudeCmd = `claude mcp add --transport http director ${MCP_URL} --header "Authorization: Bearer ${tokenValue}"`;
+  const codexToml = [
+    '[mcp_servers.director]',
+    `url = "${MCP_URL}"`,
+    `http_headers = { Authorization = "Bearer ${tokenValue}" }`,
+    '',
+    '# Lets Codex save reviews without asking each time (needed for codex exec)',
+    '[mcp_servers.director.tools.submit_review]',
+    'approval_mode = "approve"',
+    '[mcp_servers.director.tools.submit_recheck]',
+    'approval_mode = "approve"',
+  ].join('\n');
+
+  return (
+    <div className="settings-box">
+      <Section title="Shop" desc="Contact sheets choose photos for your shop collections.">
+        <Row title="Shop folder" caption="The folder that contains Collections/<collection>/Selects.">
+          <div className="input h52" style={{ display: 'flex', alignItems: 'center', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+            <span className="trim" title={settings.shopFolder}>{settings.shopFolder || 'Not set'}</span>
+          </div>
+          <div className="row gap-8" style={{ marginTop: 12 }}>
+            <button type="button" className="btn secondary small" onClick={chooseShop}>Choose folder…</button>
+          </div>
+          {shop && (
+            <div className="test-result">
+              <Icon name={shop.ok ? 'status-active' : 'status-alert'} size={14} />
+              <span>{shop.ok ? `${shop.collections.length} collections: ${shop.collections.map((c) => `${c.name} (${c.selects.length})`).join(', ')}` : 'No Collections folder found here.'}</span>
+            </div>
+          )}
+        </Row>
+        <Row title="House rules" caption="A text or Markdown file agents read first: editions, papers, curation rules.">
+          <input
+            className="input h52"
+            defaultValue={settings.shopContextFile}
+            key={settings.shopContextFile}
+            spellCheck={false}
+            placeholder="/path/to/shop-context.md"
+            onBlur={(e) => { if (e.target.value.trim() !== settings.shopContextFile) updateSettings({ shopContextFile: e.target.value.trim() }); }}
+            aria-label="House rules file"
+          />
+          {shop && settings.shopContextFile && (
+            <div className="test-result">
+              <Icon name={shop.context ? 'status-active' : 'status-alert'} size={14} />
+              <span>{shop.context ? `Read ${shop.context.length.toLocaleString()} characters.` : 'That file could not be read.'}</span>
+            </div>
+          )}
+        </Row>
+        <Row title="Shop brief" caption="What every agent is asked to do on a contact sheet." top>
+          <textarea
+            className="textarea"
+            rows={9}
+            value={brief}
+            onChange={(e) => setBrief(e.target.value)}
+            onBlur={() => { if (brief !== settings.shopBrief) updateSettings({ shopBrief: brief }); }}
+            aria-label="Shop brief"
+          />
+        </Row>
+        <Row title="Earlier notes" caption="Advice from past chats, shown with each photo and available to agents.">
+          <div className="input h52" style={{ display: 'flex', alignItems: 'center' }}>
+            {history ? `${history.notes} notes on ${history.photos} photos` : '…'}
+          </div>
+          <div className="row gap-8" style={{ marginTop: 12 }}>
+            <button type="button" className="btn secondary small" onClick={importHistory}>Import review history…</button>
+          </div>
+          {importMsg && <div className="test-result"><Icon name="status-active" size={14} /><span>{importMsg}</span></div>}
+        </Row>
+      </Section>
+
+      <Section title="Agent access" desc="Agents (Claude, Codex, Ateliar) connect to Director with their own token. They can read sheets, look at photos and submit reviews. They cannot approve, move or delete anything. Director must be open.">
+        <Row title="Connection" caption="Director's agent address.">
+          <div className="input h52" style={{ display: 'flex', alignItems: 'center' }}><span className="trim">{MCP_URL}</span></div>
+        </Row>
+        <Row title="Tokens" caption="One per agent. Revoke any time." top>
+          <div>
+            {tokens.length === 0 && <p className="help">No agent tokens yet.</p>}
+            {tokens.map((t) => (
+              <div key={t.id} className="agent-token">
+                <div className="settings-caption" style={{ width: 'auto' }}>
+                  <b>{t.name}</b>
+                  <span>{t.prefix}… · created {formatDate(t.createdAt)} · {t.lastUsedAt ? `last used ${formatDate(t.lastUsedAt)}` : 'not used yet'}</span>
+                </div>
+                <button type="button" className="btn cancel small" onClick={() => revoke(t)}>Revoke</button>
+              </div>
+            ))}
+            <div className="row gap-8" style={{ marginTop: 16 }}>
+              <input className="input" style={{ flex: 1 }} value={name} placeholder="Agent name, e.g. Claude" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addToken(); }} aria-label="Agent name" />
+              <button type="button" className="btn" onClick={addToken} disabled={!name.trim()}>New token</button>
+            </div>
+            {error && <div className="form-error" style={{ marginTop: 8 }}>{error}</div>}
+          </div>
+        </Row>
+        {created && (
+          <Row title={`Token for ${created.name}`} caption="Shown once. Copy it now; Director keeps only a fingerprint." top>
+            <div className="output-box auto"><div className="output-text mono-13">{created.token}</div></div>
+            <div className="row gap-8" style={{ marginTop: 12 }}>
+              <button type="button" className="btn secondary small" onClick={() => copy('token', created.token)}>{copied === 'token' ? 'Copied' : 'Copy token'}</button>
+              <button type="button" className="btn secondary small" onClick={() => setCreated(null)}>Done</button>
+            </div>
+          </Row>
+        )}
+        <Row title="Claude Code" caption="Run once in Terminal." top>
+          <div className="output-box auto"><div className="output-text mono-13">{claudeCmd}</div></div>
+          <div style={{ marginTop: 12 }}><button type="button" className="btn secondary small" onClick={() => copy('claude', claudeCmd)}>{copied === 'claude' ? 'Copied' : 'Copy command'}</button></div>
+        </Row>
+        <Row title="Codex" caption="Add to ~/.codex/config.toml." top>
+          <div className="output-box auto"><div className="output-text mono-13">{codexToml}</div></div>
+          <div style={{ marginTop: 12 }}><button type="button" className="btn secondary small" onClick={() => copy('codex', codexToml)}>{copied === 'codex' ? 'Copied' : 'Copy settings'}</button></div>
+        </Row>
+      </Section>
+    </div>
   );
 }

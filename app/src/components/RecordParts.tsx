@@ -27,17 +27,17 @@ export function EditableTitle({ value, editing, onDone }: { value: string; editi
   );
 }
 
-export function RecordToolbar({ favourite, onEdit, onFavourite, onDelete, disabled }: {
-  favourite: boolean; onEdit: () => void; onFavourite: () => void; onDelete: () => void; disabled?: boolean;
+export function RecordToolbar({ favourite, onEdit, onFavourite, onDelete, disabled, hideFavourite }: {
+  favourite: boolean; onEdit: () => void; onFavourite: () => void; onDelete: () => void; disabled?: boolean; hideFavourite?: boolean;
 }) {
   return (
-    <div className="toolbar-actions">
+    <div className="toolbar-actions" style={hideFavourite ? { width: 50 } : undefined}>
       <button type="button" className="tool-btn" title="Edit title" onClick={onEdit} disabled={disabled}>
         <Icon name="pencil" size={13} />
       </button>
-      <button type="button" className={`tool-btn${favourite ? ' on' : ''}`} title={favourite ? 'Remove favourite' : 'Favourite'} aria-pressed={favourite} onClick={onFavourite} disabled={disabled}>
+      {!hideFavourite && <button type="button" className={`tool-btn${favourite ? ' on' : ''}`} title={favourite ? 'Remove favourite' : 'Favourite'} aria-pressed={favourite} onClick={onFavourite} disabled={disabled}>
         <Icon name="Star" size={15} filled={favourite} />
-      </button>
+      </button>}
       <button type="button" className="tool-btn" title="Delete" onClick={onDelete} disabled={disabled}>
         <Icon name="bin" size={13} />
       </button>

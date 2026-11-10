@@ -13,6 +13,8 @@ import Projects from './pages/Projects';
 import ProjectDetail from './pages/ProjectDetail';
 import Prompts from './pages/Prompts';
 import Settings from './pages/Settings';
+import ContactSheets from './pages/ContactSheets';
+import ContactSheetDetail from './pages/ContactSheetDetail';
 
 const router = createBrowserRouter([
   {
@@ -27,6 +29,8 @@ const router = createBrowserRouter([
       { path: 'design-studio/:id', element: <RecordDetail origin={{ backLabel: 'Back to Design Studio', backTo: '/design-studio' }} /> },
       { path: 'compare', element: <CompareLibrary /> },
       { path: 'compare/:id', element: <RecordDetail origin={{ backLabel: 'Back to Compare', backTo: '/compare' }} /> },
+      { path: 'contact-sheets', element: <ContactSheets /> },
+      { path: 'contact-sheets/:id', element: <ContactSheetDetail /> },
       { path: 'projects', element: <Projects /> },
       { path: 'projects/:id', element: <ProjectDetail /> },
       {

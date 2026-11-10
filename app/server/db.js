@@ -104,6 +104,18 @@ export const DEFAULT_SETTINGS = {
   customInstructions: '',
   theme: 'Dark',
   accent: '#B95A36',
+  // Contact sheets: the shop folder holds Collections/<name>/{Contact-Sheets,Selects,…}.
+  shopFolder: '',
+  shopContextFile: '',
+  shopBrief: [
+    'You are selecting photographs for a fine-art print shop: limited edition, hand-numbered prints sold in collections.',
+    'For every photograph on the sheet, decide pick, maybe or reject, and say why in one or two plain sentences.',
+    'Judge it as a print people will hang: composition, light, a clear subject, and whether it holds up at large sizes.',
+    'Judge it against the collection: does it fit the collection\'s idea, and does it add something the current Selects do not already do? Reject near-duplicates of an existing Select and say which one.',
+    'When several frames show the same moment, pick the strongest one and say why.',
+    'For each pick or maybe, list the concrete fixes needed before printing (crop, straighten, dust, tones, colour), the largest print size it can hold (8x10, 11x14, A3, A2) and, if relevant, a paper.',
+    'No padding and no compliments. Short, specific, honest.',
+  ].join('\n'),
 };
 
 export function getSettings() {

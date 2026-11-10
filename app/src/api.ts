@@ -84,6 +84,114 @@ export interface Settings {
   customInstructions: string;
   theme: string;
   accent: string;
+  shopFolder: string;
+  shopContextFile: string;
+  shopBrief: string;
+}
+
+export type Verdict = 'pick' | 'maybe' | 'reject';
+export type Decision = 'pending' | 'selected' | 'declined';
+export type SheetStatus = 'open' | 'reviewed' | 'approved';
+
+export interface Fix { text: string; done: boolean }
+
+export interface ReviewPick {
+  reviewId: string;
+  imageId: string;
+  verdict: Verdict;
+  reason: string;
+  collectionFit: string;
+  fixes: Fix[];
+  maxPrintSize: string;
+  paper: string;
+}
+
+export interface SheetReview {
+  id: string;
+  agent: string;
+  model: string;
+  summary: string;
+  createdAt: string;
+  picks: ReviewPick[];
+}
+
+export interface SheetImage {
+  id: string;
+  fileId: string;
+  filename: string;
+  path: string;
+  fileKey: string;
+  position: number;
+  decision: Decision;
+  note: string;
+  recheck: boolean;
+  recheckNote: string;
+  copiedTo: string | null;
+  missing: boolean;
+}
+
+export interface ImageCheck {
+  id: string;
+  imageId: string;
+  agent: string;
+  verdict: 'ready' | 'needs_work';
+  notes: string;
+  createdAt: string;
+}
+
+export interface Sheet {
+  id: string;
+  title: string;
+  collection: string;
+  collectionPath: string;
+  folderPath: string;
+  brief: string;
+  approvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  status: SheetStatus;
+  photoCount: number;
+  selectedCount: number;
+  declinedCount: number;
+  recheckCount: number;
+  reviewCount: number;
+  lastReviewAt: string | null;
+  coverFileId: string | null;
+  images?: SheetImage[];
+  reviews?: SheetReview[];
+  checks?: ImageCheck[];
+  scan?: { added: number; failed: string[] };
+  approval?: { selected: number; copied: string[]; skipped: string[] };
+}
+
+export interface HistoryEntry {
+  type: 'note' | 'review' | 'check' | 'decision';
+  source: string;
+  date: string;
+  kind: string;
+  title?: string | null;
+  verdict?: string | null;
+  text: string;
+  fixes?: Fix[];
+  maxPrintSize?: string;
+  paper?: string;
+}
+
+export interface ShopInfo {
+  folder: string;
+  ok: boolean;
+  collections: { name: string; path: string; selects: string[] }[];
+  brief: string;
+  context: string;
+  contextFile: string | null;
+}
+
+export interface AgentToken {
+  id: string;
+  name: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
 }
 
 export interface Status {

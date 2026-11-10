@@ -12,6 +12,18 @@ If one is already open, the other simply connects to it. Your feedback, comparis
 
 Requires LM Studio (or another OpenAI-compatible server) running locally for model features. Set the server URL and models in **Settings → Model**. The web version also needs Node.js 22.13 or newer.
 
+## Contact Sheets (shop selection)
+
+Contact Sheets choose photos for the shop's collections.
+
+1. **Settings → Contact Sheets:** set the shop folder (the one that contains `Collections/<collection>/Selects`), the house-rules file, and the shop brief. Create one token per agent.
+2. **Create a sheet:** pick a collection. Director makes `Collections/<collection>/Contact-Sheets/<title>/`, or uses a folder you choose. Put photos there and use **Scan folder**. Photos are linked in place, never copied or moved.
+3. **Ask an agent:** connect Claude Code or Codex to `http://director.localhost/mcp` with its token (copy the setup from Settings), then paste the request from the sheet's **Brief & agents** tab. The agent gives every photo pick, maybe or reject, with a reason, collection fit, fixes before printing, the largest print size, and a paper.
+4. **Decide:** open each photo to select or decline it, tick fixes as you do them, and read earlier notes from past chats. **Ask for a re-check** after editing.
+5. **Approve selection:** optionally copies the selected originals into the collection's `Selects` folder. It never overwrites or deletes anything.
+
+Agents can read sheets, look at photos and submit reviews or re-checks. They cannot approve, move, copy or delete anything. Director must be open for agents to connect.
+
 ## Where things live
 
 - `app/` — the application: interface in `app/src`, local server in `app/server`, Mac app wrapper in `app/electron`.

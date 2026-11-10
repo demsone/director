@@ -9,6 +9,7 @@ const NAV = [
   { to: '/design-studio', label: 'Design Studio', match: ['/design-studio'] },
   { to: '/darkroom', label: 'Darkroom', match: ['/darkroom'] },
   { to: '/compare', label: 'Compare', match: ['/compare'] },
+  { to: '/contact-sheets', label: 'Contact Sheets', match: ['/contact-sheets'] },
   { to: '/projects', label: 'Projects', match: ['/projects'] },
   { to: '/prompts', label: 'Prompts', match: ['/prompts'] },
   { to: '/settings', label: 'Settings', match: ['/settings'] },
