@@ -14,9 +14,11 @@ export async function startServer({ port = Number(process.env.PORT || 4747), dev
   const { api, serveFile } = await import('./routes.js');
   const { sheetsApi } = await import('./sheets.js');
   const { mcpRouter } = await import('./mcp.js');
+  const { retouchApi } = await import('./retouch.js');
   const app = express();
   app.disable('x-powered-by');
   app.use('/mcp', mcpRouter);
+  app.use('/api', retouchApi);
   app.use('/api', sheetsApi);
   app.use('/api', api);
   app.get('/files/:id{/:variant}', serveFile);

@@ -24,6 +24,24 @@ Contact Sheets choose photos for the shop's collections.
 
 Agents can read sheets, look at photos and submit reviews or re-checks. They cannot approve, move, copy or delete anything. Director must be open for agents to connect.
 
+## Retouch (darkroom fixes)
+
+Retouch fixes a photograph with AI image services, built from MISE Studio's "This picture". It never regenerates the scene.
+
+- **Focus & noise:** Sharpen (AI focus restoration), Denoise.
+- **Clean up:** Dust & Scratches (film scans), Sensor Spots (found automatically), Fix Fringing, Paint & Fix (paint an area, say what to do).
+- **Tone & shape:** Highlights / Shadows, Straighten / Perspective, Restore Old Photo.
+- **Your words:** Fix (one fix in plain words).
+- **Size & output:** Upscale 2×/4×, Print Ready (exact pixels for 8×10 to A1 at 300 ppi; large photos are resized free on this Mac, small ones are first AI-upscaled with Venice), Remove Background.
+- **Ask Director:** the local vision model (Settings → Model) looks at the photo and suggests fixes; click one to select it.
+- **Send to Darkroom:** opens the photo or a version in Director for photography feedback.
+
+1. **Settings → Image Services:** use **Copy MISE's settings**, or paste a Venice key. ChatGPT through Codex works with no key if Codex is signed in.
+2. **Retouch → Add photos…** links photos from Finder in place. Originals are never changed.
+3. Each fix is a new version (Sharpen, Fix and Paint & Fix keep the exact pixel size and format). Pick a version on the strip to fix it further, compare **Before / After**, check at **100%**, then **Save next to original** (never overwrites).
+
+Versions live in `~/Library/Application Support/Director/retouch/`; keys in `providers.json` beside the database.
+
 ## Where things live
 
 - `app/` — the application: interface in `app/src`, local server in `app/server`, Mac app wrapper in `app/electron`.

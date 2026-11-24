@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { useApp } from '../store';
-import { api, formatBytes, formatDate, type AgentToken, type ShopInfo, type StorageInfo } from '../api';
+import { api, formatBytes, formatDate, type AgentToken, type ShopInfo, type StorageInfo, type ImageServiceSettings } from '../api';
 import { TopBar, Header } from '../components/Shell';
 import { Select, type Option } from '../components/Select';
 import { Icon } from '../components/Icon';
@@ -11,6 +11,7 @@ const SECTIONS = [
   { id: 'personalisation', label: 'Personalisation' },
   { id: 'appearance', label: 'Appearance' },
   { id: 'contact-sheets', label: 'Contact Sheets' },
+  { id: 'image-services', label: 'Image Services' },
   { id: 'prompts', label: 'Prompts' },
   { id: 'storage', label: 'Storage' },
   { id: 'keyboard', label: 'Keyboard' },
@@ -67,6 +68,7 @@ export default function Settings() {
           {section === 'personalisation' && <PersonalisationSection />}
           {section === 'appearance' && <AppearanceSection />}
           {section === 'contact-sheets' && <ContactSheetsSection />}
+          {section === 'image-services' && <ImageServicesSection />}
           {section === 'storage' && <StorageSection />}
           {section === 'keyboard' && <KeyboardSection />}
         </div>
@@ -422,6 +424,82 @@ function ContactSheetsSection() {
           <div className="output-box auto"><div className="output-text mono-13">{codexToml}</div></div>
           <div style={{ marginTop: 12 }}><button type="button" className="btn secondary small" onClick={() => copy('codex', codexToml)}>{copied === 'codex' ? 'Copied' : 'Copy settings'}</button></div>
         </Row>
+      </Section>
+    </div>
+  );
+}
+
+type CustomDraft = { id: string; name: string; baseUrl: string; models: string; apiKey: string; keyHint: string; removeKey?: boolean };
+
+function ImageServicesSection() {
+  const [s, setS] = useState<ImageServiceSettings | null>(null);
+  const [key, setKey] = useState('');
+  const [msg, setMsg] = useState('');
+  const [custom, setCustom] = useState<CustomDraft[]>([]);
+  const fromStatus = (st: ImageServiceSettings) => {
+    setS(st);
+    setCustom(st.custom.map((c) => ({ id: c.id, name: c.name, baseUrl: c.baseUrl, models: c.models.join(', '), apiKey: '', keyHint: c.keyHint })));
+  };
+  useEffect(() => { api.get<ImageServiceSettings>('/api/retouch/settings').then(fromStatus); }, []);
+  if (!s) return null;
+
+  const patch = async (body: unknown, done?: string) => {
+    setMsg('');
+    try { fromStatus(await api.patch<ImageServiceSettings>('/api/retouch/settings', body)); if (done) setMsg(done); } catch (e) { setMsg((e as Error).message); }
+  };
+  const importMise = async () => {
+    if (!window.confirm('Copy MISE\'s image service settings on this Mac (Venice key, Codex, other services) into Director? Director\'s current ones are replaced.')) return;
+    try { fromStatus(await api.post<ImageServiceSettings>('/api/retouch/settings/import-mise')); setMsg('Copied from MISE.'); } catch (e) { setMsg((e as Error).message); }
+  };
+  const setC = (i: number, p: Partial<CustomDraft>) => setCustom((cs) => cs.map((c, j) => (j === i ? { ...c, ...p } : c)));
+
+  return (
+    <div className="settings-box">
+      <Section title="Image services" desc="Used by Retouch to fix photos. Keys stay on this Mac in Director's data folder and are never shown again.">
+        {s.miseAvailable && (
+          <Row title="Copy from MISE" caption="MISE on this Mac already has image services set up.">
+            <div><button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={importMise}>Copy MISE's settings</button></div>
+          </Row>
+        )}
+        <Row title="Venice API key" caption="Sharpen, Fix, Paint & Fix, Upscale and Remove Background. Paid per picture from your Venice balance.">
+          <input className="input h52" type="password" value={key} autoComplete="off" spellCheck={false}
+            placeholder={s.venice.configured ? `Saved (${s.venice.keyHint}). Type a new key to replace it.` : 'Paste your Venice API key'}
+            onChange={(e) => setKey(e.target.value)} aria-label="Venice API key" />
+          <div className="row gap-8" style={{ marginTop: 12 }}>
+            <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} disabled={!key.trim()} onClick={() => { patch({ venice: { apiKey: key } }, 'Venice key saved.'); setKey(''); }}>Save key</button>
+            {s.venice.configured && <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={() => { if (window.confirm('Remove the saved Venice key?')) patch({ venice: { removeKey: true } }, 'Venice key removed.'); }}>Remove key</button>}
+          </div>
+        </Row>
+        <Row title="Venice Safe Mode" caption="Venice blurs pictures it considers adult content while this is on.">
+          <label className="check"><input type="checkbox" checked={s.venice.safeMode} onChange={(e) => patch({ venice: { safeMode: e.target.checked } })} /> Safe Mode</label>
+        </Row>
+        <Row title="ChatGPT through Codex" caption="Sharpen and Fix with your ChatGPT plan, no API key. Needs the Codex app signed in on this Mac.">
+          <div className="test-result" style={{ marginTop: 0 }}>
+            <Icon name={s.codex.found ? 'status-active' : 'status-alert'} size={14} />
+            <span>{s.codex.found ? `Found: ${s.codex.path}` : 'Codex was not found on this Mac.'}</span>
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <Select value={s.codex.model} size="h52" primaryText options={s.codex.models.map((m) => ({ value: m.id, label: m.name }))} onChange={(v) => patch({ codex: { model: v } })} ariaLabel="ChatGPT model" />
+          </div>
+        </Row>
+        <Row title="Other services" caption="Any service that speaks the OpenAI Images API (address, key, model names). Used for Sharpen and Fix." top>
+          <div className="rt-stack">
+            {custom.map((c, i) => (
+              <div key={c.id || i} className="rt-custom">
+                <input className="input" value={c.name} placeholder="Name" onChange={(e) => setC(i, { name: e.target.value })} aria-label="Service name" />
+                <input className="input" value={c.baseUrl} placeholder="https://api.example.com/v1" spellCheck={false} onChange={(e) => setC(i, { baseUrl: e.target.value })} aria-label="Service address" />
+                <input className="input" type="password" value={c.apiKey} autoComplete="off" placeholder={c.keyHint ? `Key saved (${c.keyHint})` : 'API key'} onChange={(e) => setC(i, { apiKey: e.target.value })} aria-label="Service API key" />
+                <input className="input" value={c.models} placeholder="Model names, comma separated" spellCheck={false} onChange={(e) => setC(i, { models: e.target.value })} aria-label="Model names" />
+                <div><button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={() => setCustom((cs) => cs.filter((_, j) => j !== i))}>Remove service</button></div>
+              </div>
+            ))}
+            <div className="row gap-8">
+              <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={() => setCustom((cs) => [...cs, { id: '', name: '', baseUrl: '', models: '', apiKey: '', keyHint: '' }])}>Add service</button>
+              <button type="button" className="btn small" style={{ padding: '0 14px' }} onClick={() => patch({ custom: custom.map((c) => ({ id: c.id, name: c.name, baseUrl: c.baseUrl, models: c.models, apiKey: c.apiKey })) }, 'Services saved.')}>Save services</button>
+            </div>
+          </div>
+        </Row>
+        {msg && <div className="test-result"><span>{msg}</span></div>}
       </Section>
     </div>
   );

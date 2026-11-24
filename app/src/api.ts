@@ -345,3 +345,87 @@ export function formatBytes(n: number) {
   if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
+
+// ---------- Retouch (darkroom fixes with AI image services) ----------
+export type RetouchTool = 'sharpen' | 'denoise' | 'dust' | 'spots' | 'fringe' | 'tones' | 'straighten' | 'restore'
+  | 'fix' | 'mask' | 'upscale' | 'print' | 'background';
+
+export interface RetouchAdvice {
+  model: string;
+  summary: string;
+  suggestions: { tool: RetouchTool; reason: string; note: string }[];
+}
+
+export interface PrintSize { id: string; label: string; pixels: number }
+
+export interface RetouchVersion {
+  id: string;
+  photoId: string;
+  parentId: string | null;
+  fileId: string;
+  path: string;
+  tool: RetouchTool;
+  service: string;
+  model: string;
+  note: string;
+  prompt: string;
+  costUsd: number | null;
+  serviceSize: string;
+  savedSize: string;
+  savedTo: string | null;
+  createdAt: string;
+  missing: boolean;
+}
+
+export interface RetouchPhoto {
+  id: string;
+  fileId: string;
+  path: string;
+  filename: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  missing: boolean;
+  versionCount: number;
+  latestFileId: string | null;
+  versions?: RetouchVersion[];
+}
+
+export interface RetouchJob {
+  id: string;
+  photoId: string;
+  tool: RetouchTool;
+  service: string;
+  model: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  label: string;
+  startedAt: string;
+  finishedAt: string | null;
+  error: { code: string; message: string } | null;
+  versionId: string | null;
+}
+
+export interface ImageServiceModel { id: string; name: string; price: number | null; included?: boolean }
+
+export interface ImageService {
+  id: string;
+  name: string;
+  kind: 'venice' | 'codex' | 'custom';
+  tools: RetouchTool[];
+  models: ImageServiceModel[];
+  defaultModel?: string;
+  error: string | null;
+  upscalePrice?: { 2: number | null; 4: number | null };
+}
+
+export interface ImageServiceSettings {
+  venice: { configured: boolean; keyHint: string; safeMode: boolean };
+  codex: { found: boolean; path: string; model: string; models: { id: string; name: string }[] };
+  custom: { id: string; name: string; baseUrl: string; models: string[]; configured: boolean; keyHint: string }[];
+  miseAvailable: boolean;
+}
+
+export function formatUsd(n: number | null | undefined) {
+  if (n == null) return '';
+  return n < 0.1 ? `$${n.toFixed(3).replace(/0$/, '')}` : `$${n.toFixed(2)}`;
+}
