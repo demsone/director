@@ -386,6 +386,9 @@ export interface RetouchPhoto {
   createdAt: string;
   updatedAt: string;
   missing: boolean;
+  /** Opened from Lightroom (Edit In): the file Send back replaces. */
+  returnPath: string | null;
+  returnedAt: string | null;
   versionCount: number;
   latestFileId: string | null;
   versions?: RetouchVersion[];

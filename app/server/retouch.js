@@ -19,7 +19,8 @@ import { linkFile } from './routes.js';
 import { veniceClient, priceOf, ServiceError } from './imaging/venice.js';
 import { codexClient, findCodex, CODEX_MODELS, effortFor } from './imaging/codex.js';
 import { customClient } from './imaging/custom.js';
-import { matchOriginalSize, pixelSize } from './imaging/match-size.js';
+import { pixelSize } from './imaging/match-size.js';
+import { finishPicture, SRGB } from './imaging/finish.js';
 
 const run = promisify(execFile);
 export const RETOUCH_DIR = path.join(DATA_DIR, 'retouch');
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS retouch_versions (
 );
 CREATE INDEX IF NOT EXISTS retouch_versions_photo ON retouch_versions(photo_id, created_at);
 `);
+// Lightroom Edit In: the file Lightroom made for Director (return_path), and where Director keeps
+// that file as it was before the first Send back (the photo's "Original" then points there).
+for (const col of ['return_path', 'returned_at']) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('retouch_photos') WHERE name = ?").get(col)) db.exec(`ALTER TABLE retouch_photos ADD COLUMN ${col} TEXT`);
+}
 
 // ---------------------------------------------------------------- the fixes
 export const TOOLS = {
@@ -278,6 +284,7 @@ function hydratePhoto(r, full = false) {
   const out = {
     id: r.id, fileId: r.file_id, path: r.path, filename: r.filename, title: r.title,
     createdAt: r.created_at, updatedAt: r.updated_at, missing: !fs.existsSync(r.path),
+    returnPath: r.return_path || null, returnedAt: r.returned_at || null,
     versionCount: versions.length, latestFileId: versions.length ? versions[versions.length - 1].fileId : null,
   };
   if (full) out.versions = versions;
@@ -290,6 +297,7 @@ function getPhoto(id) {
 }
 
 const previewOf = (fileId) => path.join(FILES_DIR, `${fileId}.preview.jpg`);
+const fullOf = (fileId) => path.join(FILES_DIR, `${fileId}.full.jpg`);
 
 // Removes a version's own file (Director's copy only) and its preview, unless used elsewhere.
 function removeVersionFiles(v) {
@@ -299,6 +307,7 @@ function removeVersionFiles(v) {
   try { usedBySheet = !!db.prepare('SELECT 1 FROM sheet_images WHERE file_id = ?').get(v.file_id); } catch { /* no sheets table */ }
   if (!used && !usedBySheet) {
     fs.rmSync(previewOf(v.file_id), { force: true });
+    fs.rmSync(fullOf(v.file_id), { force: true });
     db.prepare('DELETE FROM files WHERE id = ?').run(v.file_id);
   }
 }
@@ -314,7 +323,12 @@ function publicJob(j) {
 async function sipsJpeg(src, longest) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'director-retouch-'));
   const out = path.join(dir, 'in.jpg');
-  await run('/usr/bin/sips', ['-Z', String(longest), '-s', 'format', 'jpeg', '-s', 'formatOptions', '95', src, '--out', out], { timeout: 120000 });
+  const upright = path.join(dir, 'upright.bmp');
+  // The services work in sRGB: convert to it, so they see the colours as they are. Going through
+  // BMP turns the pixels upright: a portrait NEF is stored on its side with a rotate tag, and a
+  // service that ignores the tag would otherwise see (and return) the photo sideways.
+  await run('/usr/bin/sips', ['-Z', String(longest), '-m', SRGB, '-s', 'format', 'bmp', src, '--out', upright], { timeout: 120000 });
+  await run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '95', '-e', SRGB, upright, '--out', out], { timeout: 120000 });
   return { file: out, bytes: await fsp.readFile(out), cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
 }
 
@@ -366,8 +380,6 @@ async function printReady(job, input, preview, temp) {
   const target = Math.round(size.inches * PPI);
   const src = await pixelSize(input.sourcePath);
   const longest = Math.max(src.width, src.height);
-  const lower = path.extname(input.sourcePath).toLowerCase();
-  const [format, ext] = /\.(jpe?g|heic)$/.test(lower) ? ['jpeg', '.jpg'] : /\.tiff?$/.test(lower) ? ['tiff', '.tif'] : ['png', '.png'];
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'director-print-'));
   temp.push({ cleanup: () => fsp.rm(dir, { recursive: true, force: true }) });
   let from = input.sourcePath; let serviceSize = ''; let costUsd = null; let model;
@@ -387,14 +399,11 @@ async function printReady(job, input, preview, temp) {
     job.service = 'local';
     model = `${size.label} at ${PPI} ppi${longest < target ? ' · enlarged on this Mac' : ''}`;
   }
-  // Resized through a lossless TIFF: sips does not write 300 ppi into a JPEG whose pixels it left alone.
-  const dpi = ['-s', 'dpiWidth', String(PPI), '-s', 'dpiHeight', String(PPI)];
-  const mid = path.join(dir, 'resized.tif');
-  const out = path.join(dir, `print${ext}`);
-  await run('/usr/bin/sips', ['-s', 'format', 'tiff', '-Z', String(target), ...dpi, from, '--out', mid], { timeout: 180000 });
-  await run('/usr/bin/sips', ['-s', 'format', format, ...(format === 'jpeg' ? ['-s', 'formatOptions', '95'] : []), ...dpi, mid, '--out', out], { timeout: 180000 });
-  const done = await pixelSize(out);
-  return { bytes: await fsp.readFile(out), ext, serviceSize, savedSize: `${done.width}×${done.height}`, model, costUsd };
+  // A raw or TIFF source becomes a 16-bit TIFF; JPEG stays JPEG. 300 ppi is written into the file.
+  const done = from === input.sourcePath
+    ? await finishPicture({ file: from, sourcePath: input.sourcePath, fit: 'longest', longest: target, dpi: PPI })
+    : await finishPicture({ bytes: await fsp.readFile(from), sourcePath: input.sourcePath, fit: 'longest', longest: target, dpi: PPI });
+  return { bytes: done.bytes, ext: done.ext, serviceSize: serviceSize || done.serviceSize, savedSize: done.savedSize, model, costUsd };
 }
 
 async function execute(job, input) {
@@ -452,11 +461,11 @@ async function execute(job, input) {
     let bytes = printed ? printed.bytes : picture.bytes;
     let ext = printed ? printed.ext : picture.mime === 'image/jpeg' ? '.jpg' : picture.mime === 'image/webp' ? '.webp' : '.png';
     let serviceSize = printed ? printed.serviceSize : ''; let savedSize = printed ? printed.savedSize : '';
-    if (TOOLS[tool].sameSize) {
-      const m = await matchOriginalSize(picture.bytes, sourcePath);
-      bytes = m.bytes; ext = m.ext;
-      serviceSize = `${m.serviceSize.width}×${m.serviceSize.height}`;
-      savedSize = `${m.size.width}×${m.size.height}`;
+    // Fixes come back at exactly the source's pixel size; raw and TIFF sources as 16-bit TIFF,
+    // in the source's colour profile. Upscales keep their new size. A cut-out stays PNG (transparency).
+    if (TOOLS[tool].sameSize || tool === 'upscale') {
+      const m = await finishPicture({ bytes: picture.bytes, sourcePath, fit: tool === 'upscale' ? 'none' : 'match' });
+      bytes = m.bytes; ext = m.ext; serviceSize = m.serviceSize; savedSize = m.savedSize;
     }
     stopped();
     const dir = path.join(RETOUCH_DIR, photo.id);
@@ -549,7 +558,7 @@ retouchApi.post('/retouch/versions/:id/save', wrap(async (req, res) => {
   const v = db.prepare('SELECT * FROM retouch_versions WHERE id = ?').get(req.params.id);
   if (!v) return res.status(404).json({ error: 'That version no longer exists.' });
   const photo = db.prepare('SELECT * FROM retouch_photos WHERE id = ?').get(v.photo_id);
-  const dir = path.dirname(photo.path);
+  const dir = path.dirname(photo.return_path || photo.path);
   if (!fs.existsSync(dir)) return res.status(404).json({ error: `The original's folder is not available: ${dir}` });
   let out = path.join(dir, path.basename(v.path));
   const ext = path.extname(out); const stem = out.slice(0, -ext.length);
@@ -557,6 +566,52 @@ retouchApi.post('/retouch/versions/:id/save', wrap(async (req, res) => {
   await fsp.copyFile(v.path, out, fs.constants.COPYFILE_EXCL);
   db.prepare('UPDATE retouch_versions SET saved_to = ? WHERE id = ?').run(out, v.id);
   res.json(getPhoto(v.photo_id));
+}));
+
+// Opened from another app (Lightroom: Photo → Edit In → Director). The file is linked where it is;
+// opening the same file again goes back to the same photo.
+const OPENABLE = /\.(tiff?|jpe?g|png|heic|heif|nef|nrw|cr2|cr3|crw|arw|srf|sr2|raf|orf|rw2|pef|dng|3fr|iiq|erf|mos|mrw|x3f|srw|rwl)$/i;
+retouchApi.post('/retouch/open', wrap(async (req, res) => {
+  const p = path.resolve(String(req.body?.path || ''));
+  if (!OPENABLE.test(p) || !fs.existsSync(p)) return res.status(400).json({ error: `Director cannot open ${path.basename(p) || 'that file'}.` });
+  const known = db.prepare('SELECT id FROM retouch_photos WHERE return_path = ? ORDER BY updated_at DESC').get(p);
+  if (known) return res.json({ id: known.id, existing: true });
+  const f = await linkFile(p);
+  const id = newId(); const t = now();
+  db.prepare('INSERT INTO retouch_photos (id, file_id, path, filename, title, return_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, f.id, p, f.filename, f.filename.replace(/\.[^.]+$/, ''), p, t, t);
+  res.json({ id, existing: false });
+}));
+
+// Send back: the chosen version replaces the file the other app gave Director, so Lightroom shows the
+// fix in place of its "-Edit" TIFF. The first time, Director keeps that file as it was, and the photo's
+// Original points to the kept copy. The replacement is written beside the file and swapped in at once.
+retouchApi.post('/retouch/versions/:id/return', wrap(async (req, res) => {
+  const v = db.prepare('SELECT * FROM retouch_versions WHERE id = ?').get(req.params.id);
+  if (!v) return res.status(404).json({ error: 'That version no longer exists.' });
+  const photo = db.prepare('SELECT * FROM retouch_photos WHERE id = ?').get(v.photo_id);
+  const target = photo.return_path;
+  if (!target) return res.status(400).json({ error: 'This photo was not opened from Lightroom.' });
+  if (!fs.existsSync(v.path)) return res.status(404).json({ error: 'This version\'s file is missing.' });
+  if (!fs.existsSync(path.dirname(target))) return res.status(404).json({ error: `Lightroom's folder is not available: ${path.dirname(target)}` });
+  const kind = (x) => ({ '.tiff': '.tif', '.jpeg': '.jpg' }[path.extname(x).toLowerCase()] || path.extname(x).toLowerCase());
+  if (kind(v.path) !== kind(target)) return res.status(400).json({ error: `Lightroom gave Director a ${kind(target).slice(1).toUpperCase()}; this version is a ${kind(v.path).slice(1).toUpperCase()} (a cut-out stays PNG). Choose another version.` });
+  if (!photo.returned_at && photo.path === target && fs.existsSync(target)) {
+    const dir = path.join(RETOUCH_DIR, photo.id);
+    await fsp.mkdir(dir, { recursive: true });
+    const ext = path.extname(target);
+    let keep = path.join(dir, `${path.basename(target, ext)}-as-received${ext}`);
+    for (let n = 2; fs.existsSync(keep); n++) keep = path.join(dir, `${path.basename(target, ext)}-as-received-${n}${ext}`);
+    await fsp.copyFile(target, keep, fs.constants.COPYFILE_EXCL);
+    const kept = await linkFile(keep);
+    db.prepare('UPDATE retouch_photos SET file_id = ?, path = ? WHERE id = ?').run(kept.id, keep, photo.id);
+  }
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.director-${crypto.randomBytes(4).toString('hex')}`);
+  await fsp.copyFile(v.path, tmp);
+  await fsp.rename(tmp, target);
+  db.prepare('UPDATE retouch_versions SET saved_to = ? WHERE id = ?').run(target, v.id);
+  db.prepare('UPDATE retouch_photos SET returned_at = ?, updated_at = ? WHERE id = ?').run(now(), now(), photo.id);
+  res.json(getPhoto(photo.id));
 }));
 
 retouchApi.post('/retouch/reveal', wrap(async (req, res) => {
@@ -619,6 +674,32 @@ retouchApi.post('/retouch/photos/:id/advise', wrap(async (req, res) => {
 }));
 
 retouchApi.get('/retouch/print-sizes', (req, res) => res.json(Object.entries(PRINT_SIZES).map(([id, s]) => ({ id, label: s.label, pixels: Math.round(s.inches * PPI) }))));
+
+// Full-size picture for zooming in. Browsers show JPEG, PNG and WebP as they are; anything else
+// (NEF and other raw files, TIFF, HEIC) is rendered once at full size to a JPEG kept beside the
+// previews. Two requests for the same file share one conversion.
+const WEB_SHOWABLE = /\.(jpe?g|png|webp|gif)$/i;
+const rendering = new Map();
+retouchApi.get('/retouch/full/:fileId', wrap(async (req, res) => {
+  const row = db.prepare('SELECT * FROM files WHERE id = ?').get(req.params.fileId);
+  if (!row || !row.path || !fs.existsSync(row.path)) return res.status(404).json({ error: 'That file is not available.' });
+  let file = row.path; let type = row.mime;
+  if (!WEB_SHOWABLE.test(row.path)) {
+    file = fullOf(row.id); type = 'image/jpeg';
+    if (!fs.existsSync(file)) {
+      if (!rendering.has(row.id)) {
+        const tmp = `${file}.tmp.jpg`;
+        rendering.set(row.id, run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '92', row.path, '--out', tmp], { timeout: 180000 })
+          .then(() => fsp.rename(tmp, file))
+          .finally(() => rendering.delete(row.id)));
+      }
+      await rendering.get(row.id);
+    }
+  }
+  res.setHeader('Content-Type', type);
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  fs.createReadStream(file).on('error', () => res.status(404).end()).pipe(res);
+}));
 
 retouchApi.get('/retouch/services', wrap(async (req, res) => res.json(await services.list())));
 retouchApi.get('/retouch/settings', (req, res) => res.json(services.status()));

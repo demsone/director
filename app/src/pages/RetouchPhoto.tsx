@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import {
   api, fileUrl, formatDate, formatUsd,
@@ -7,8 +7,9 @@ import {
 import { TopBar, Header } from '../components/Shell';
 import { Select } from '../components/Select';
 import { useApp, emptyFeedback } from '../store';
+import { ZoomStage, drawStrokes, type Stroke } from '../components/ZoomStage';
 
-type Mode = 'view' | 'compare' | 'zoom' | 'mask';
+type Mode = 'view' | 'compare' | 'mask';
 interface ToolDef { id: RetouchTool; group: string; label: string; button: string; desc: string; note?: { label: string; placeholder: string; required: boolean }; scale?: 2 | 4; model: boolean }
 
 const SAME = 'Saved at the exact pixel size and format of the one it was made from.';
@@ -59,7 +60,6 @@ const VERSION_LABEL: Record<RetouchTool, string> = {
 };
 const versionLabel = (v: RetouchVersion) => (v.tool === 'upscale' ? `${VERSION_LABEL.upscale} ${/4/.test(v.model) ? '4×' : '2×'}`
   : v.tool === 'print' ? `Print ready · ${v.model.split(' at ')[0]}` : VERSION_LABEL[v.tool] || v.tool);
-const WEB_IMAGE = /\.(jpe?g|png|webp|gif)$/i;
 
 function remember(key: string, value?: string) {
   try {
@@ -70,76 +70,7 @@ function remember(key: string, value?: string) {
 }
 
 // ---------------------------------------------------------------- mask painting
-interface Stroke { size: number; points: [number, number][] }
-
-function drawStrokes(ctx: CanvasRenderingContext2D, strokes: Stroke[], color: string) {
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  for (const s of strokes) {
-    ctx.lineWidth = s.size;
-    if (s.points.length === 1) {
-      ctx.beginPath();
-      ctx.arc(s.points[0][0], s.points[0][1], s.size / 2, 0, Math.PI * 2);
-      ctx.fill();
-      continue;
-    }
-    ctx.beginPath();
-    s.points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-    ctx.stroke();
-  }
-}
-
-function MaskStage({ src, strokes, setStrokes, brush }: { src: string; strokes: Stroke[]; setStrokes: (fn: (s: Stroke[]) => Stroke[]) => void; brush: number }) {
-  const img = useRef<HTMLImageElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const drawing = useRef(false);
-
-  const redraw = useCallback(() => {
-    const c = canvas.current; const i = img.current;
-    if (!c || !i || !i.naturalWidth) return;
-    if (c.width !== i.naturalWidth) { c.width = i.naturalWidth; c.height = i.naturalHeight; }
-    const ctx = c.getContext('2d')!;
-    ctx.clearRect(0, 0, c.width, c.height);
-    drawStrokes(ctx, strokes, 'rgba(185, 90, 54, 0.6)');
-  }, [strokes]);
-  useEffect(() => { redraw(); }, [redraw]);
-
-  const point = (e: ReactPointerEvent<HTMLCanvasElement>): [number, number] => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const c = e.currentTarget;
-    return [((e.clientX - r.left) / r.width) * c.width, ((e.clientY - r.top) / r.height) * c.height];
-  };
-  const ratio = () => { const c = canvas.current; return c ? c.width / c.getBoundingClientRect().width : 1; };
-
-  return (
-    <div className="rt-mask-wrap">
-      <img ref={img} src={src} alt="" onLoad={redraw} draggable={false} />
-      <canvas
-        ref={canvas}
-        className="rt-mask-canvas"
-        onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          drawing.current = true;
-          const p = point(e);
-          setStrokes((s) => [...s, { size: brush * ratio(), points: [p] }]);
-        }}
-        onPointerMove={(e) => {
-          if (!drawing.current) return;
-          const p = point(e);
-          setStrokes((s) => {
-            const last = s[s.length - 1];
-            return [...s.slice(0, -1), { ...last, points: [...last.points, p] }];
-          });
-        }}
-        onPointerUp={() => { drawing.current = false; }}
-        onPointerCancel={() => { drawing.current = false; }}
-      />
-    </div>
-  );
-}
-
+// The mask is sent at the size of the preview the service sees: white = change, black = keep.
 function maskPng(strokes: Stroke[], width: number, height: number) {
   const c = document.createElement('canvas');
   c.width = width; c.height = height;
@@ -148,21 +79,6 @@ function maskPng(strokes: Stroke[], width: number, height: number) {
   ctx.fillRect(0, 0, width, height);
   drawStrokes(ctx, strokes, '#fff');
   return c.toDataURL('image/png');
-}
-
-// ---------------------------------------------------------------- compare
-function CompareStage({ before, after }: { before: string; after: string }) {
-  const [split, setSplit] = useState(50);
-  return (
-    <div className="rt-compare">
-      <img src={before} alt="Before" draggable={false} />
-      <img src={after} alt="After" draggable={false} className="rt-compare-after" style={{ clipPath: `inset(0 0 0 ${split}%)` }} />
-      <div className="rt-compare-line" style={{ left: `${split}%` }} />
-      <span className="rt-compare-tag left">Before</span>
-      <span className="rt-compare-tag right">After</span>
-      <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))} aria-label="Before and after divider" className="rt-compare-range" />
-    </div>
-  );
 }
 
 // ---------------------------------------------------------------- page
@@ -267,9 +183,9 @@ export default function RetouchPhoto() {
     let mask: string | undefined;
     if (tool.id === 'mask') {
       if (!strokes.length) { setNotice('Paint over the area to fix first.'); return; }
-      const img = document.querySelector<HTMLImageElement>('.rt-mask-wrap img');
-      if (!img?.naturalWidth) { setNotice('The picture is still loading.'); return; }
-      mask = maskPng(strokes, img.naturalWidth, img.naturalHeight);
+      const canvas = document.querySelector<HTMLCanvasElement>('canvas.rt-mask-canvas');
+      if (!canvas?.width) { setNotice('The picture is still loading.'); return; }
+      mask = maskPng(strokes, canvas.width, canvas.height);
     }
     if (!svc && !isPrint) { setNotice('No image service is ready for this fix. Set one up in Settings → Image Services.'); return; }
     try {
@@ -312,6 +228,15 @@ export default function RetouchPhoto() {
 
   const cancel = (j: RetouchJob) => api.post(`/api/retouch/jobs/${j.id}/cancel`).then(pollJobs);
   const reveal = (p: string) => api.post('/api/retouch/reveal', { path: p }).catch((e) => setNotice(e.message));
+  const sendBack = async (v: RetouchVersion) => {
+    const file = photo.returnPath!.split('/').pop();
+    const first = !photo.returnedAt;
+    if (!window.confirm(`Send this ${versionLabel(v).toLowerCase()} version back to Lightroom? It replaces ${file}, the file Lightroom made for Director, so Lightroom shows the fix next to your raw file.${first ? ' Director keeps a copy of that file as it was.' : ''}`)) return;
+    try {
+      setPhoto(await api.post<RetouchPhoto>(`/api/retouch/versions/${v.id}/return`));
+      setNotice(`Sent back to Lightroom: ${file}. Lightroom updates it in a few seconds.`);
+    } catch (e) { setNotice((e as Error).message); }
+  };
   const saveNext = async (v: RetouchVersion) => {
     try {
       const p = await api.post<RetouchPhoto>(`/api/retouch/versions/${v.id}/save`);
@@ -331,7 +256,7 @@ export default function RetouchPhoto() {
     if (title.trim() && title.trim() !== photo.title) setPhoto(await api.patch<RetouchPhoto>(`/api/retouch/photos/${photo.id}`, { title }));
   };
 
-  const big = (fileId: string, p: string) => (WEB_IMAGE.test(p) ? fileUrl(fileId, false) : fileUrl(fileId));
+  const layer = (fileId: string) => ({ full: `/api/retouch/full/${fileId}`, preview: fileUrl(fileId) });
   const stageMode: Mode = mode === 'compare' && !version ? 'view' : mode;
 
   return (
@@ -343,7 +268,7 @@ export default function RetouchPhoto() {
           title={editingTitle
             ? <input className="h2-input" defaultValue={photo.title} autoFocus onBlur={(e) => rename(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setEditingTitle(false); }} />
             : <h1 className="h2 trim" onDoubleClick={() => setEditingTitle(true)} title="Double-click to rename">{photo.title}</h1>}
-          subtitle={photo.missing ? `The original is missing: ${photo.path}` : photo.path}
+          subtitle={photo.missing ? `The original is missing: ${photo.path}` : photo.returnPath ? `From Lightroom · ${photo.returnPath}` : photo.path}
         />
 
         <div className="rt-work">
@@ -351,17 +276,18 @@ export default function RetouchPhoto() {
             <div className="rt-stage-bar">
               <span className="sheet-meta">{sourceLabel}{version?.savedSize ? ` · ${version.savedSize}` : ''}</span>
               <div className="row gap-8">
-                <button type="button" className={`btn secondary small rt-seg${stageMode === 'view' ? ' on' : ''}`} onClick={() => setMode('view')} disabled={tool.id === 'mask'}>Fit</button>
+                <button type="button" className={`btn secondary small rt-seg${stageMode === 'view' ? ' on' : ''}`} onClick={() => setMode('view')} disabled={tool.id === 'mask'}>Single</button>
                 <button type="button" className={`btn secondary small rt-seg${stageMode === 'compare' ? ' on' : ''}`} onClick={() => setMode('compare')} disabled={!version || tool.id === 'mask'}>Before / After</button>
-                <button type="button" className={`btn secondary small rt-seg${stageMode === 'zoom' ? ' on' : ''}`} onClick={() => setMode('zoom')} disabled={tool.id === 'mask'}>100%</button>
               </div>
             </div>
-            <div className={`rt-stage${stageMode === 'zoom' ? ' zoom' : ''}`}>
-              {stageMode === 'view' && <img src={fileUrl(current.fileId)} alt={sourceLabel} draggable={false} />}
-              {stageMode === 'zoom' && <img src={big(current.fileId, current.path)} alt={sourceLabel} draggable={false} />}
-              {stageMode === 'compare' && beforeFileId && <CompareStage before={fileUrl(beforeFileId)} after={fileUrl(current.fileId)} />}
-              {stageMode === 'mask' && <MaskStage src={fileUrl(current.fileId)} strokes={strokes} setStrokes={setStrokes} brush={brush} />}
-            </div>
+            <ZoomStage
+              mode={stageMode}
+              after={layer(current.fileId)}
+              before={beforeFileId ? layer(beforeFileId) : null}
+              afterLabel={sourceLabel}
+              beforeLabel={parent ? versionLabel(parent) : 'Original'}
+              mask={{ strokes, setStrokes, brush }}
+            />
             <div className="rt-strip" role="listbox" aria-label="Versions">
               {[{ key: 'original', fileId: photo.fileId, label: 'Original', sub: photo.filename }, ...versions.map((v) => ({ key: v.id, fileId: v.fileId, label: versionLabel(v), sub: formatDate(v.createdAt) }))].map((t) => (
                 <button key={t.key} type="button" role="option" aria-selected={selected === t.key} className={`rt-thumb${selected === t.key ? ' active' : ''}`}
@@ -494,10 +420,14 @@ export default function RetouchPhoto() {
                   {version.savedTo && <><dt>Saved to</dt><dd className="mono">{version.savedTo}</dd></>}
                 </dl>
               ) : (
-                <dl className="rt-info"><dt>File</dt><dd className="mono">{photo.path}</dd></dl>
+                <dl className="rt-info">
+                  <dt>{photo.returnedAt ? 'Kept copy' : 'File'}</dt><dd className="mono">{photo.path}</dd>
+                  {photo.returnPath && photo.returnPath !== photo.path && <><dt>Lightroom</dt><dd className="mono">{photo.returnPath}</dd></>}
+                </dl>
               )}
               <div className="rt-tools">
-                {version && <button type="button" className="btn small" style={{ padding: '0 14px' }} onClick={() => saveNext(version)} disabled={version.missing}>{version.savedTo ? 'Save another copy' : 'Save next to original'}</button>}
+                {version && photo.returnPath && <button type="button" className="btn small" style={{ padding: '0 14px' }} onClick={() => sendBack(version)} disabled={version.missing}>{version.savedTo === photo.returnPath ? 'Sent back · send again' : 'Send back to Lightroom'}</button>}
+                {version && <button type="button" className={`btn${photo.returnPath ? ' secondary' : ''} small`} style={{ padding: '0 14px' }} onClick={() => saveNext(version)} disabled={version.missing}>{version.savedTo && version.savedTo !== photo.returnPath ? 'Save another copy' : 'Save next to original'}</button>}
                 <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={() => reveal(version?.savedTo || current.path)}>Show in Finder</button>
                 <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={sendToDarkroom} title="Opens it in Director for photography feedback; saved feedback appears in Darkroom">Send to Darkroom</button>
                 {version && <button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={() => deleteVersion(version)}>Delete…</button>}

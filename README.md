@@ -40,6 +40,12 @@ Retouch fixes a photograph with AI image services, built from MISE Studio's "Thi
 2. **Retouch → Add photos…** links photos from Finder in place. Originals are never changed.
 3. Each fix is a new version (Sharpen, Fix and Paint & Fix keep the exact pixel size and format). Pick a version on the strip to fix it further, compare **Before / After**, check at **100%**, then **Save next to original** (never overwrites).
 
+**Zoom:** scroll to zoom where the pointer is, drag to move. ⌘+ / ⌘− step, ⌘0 fit, ⌘1 or Z 100% (one photo pixel per screen pixel), 5 = 50%, 2 = 200%, arrows move, double-click toggles fit / 100%. Before / After keeps both sides locked at any zoom; `\` flips between them. The full-size file is shown when zoomed (NEF and TIFF are rendered once to a full-size copy for viewing).
+
+**Files:** a fix of a NEF (or any raw) or a TIFF is saved as a 16-bit TIFF (ZIP compressed, the source's colour profile embedded); JPEG stays JPEG. Fixes keep the exact pixel size. The AI services work from a 2048 px sRGB copy, so the real detail added is at about that resolution.
+
+**Lightroom (Edit In):** in Lightroom Classic, Settings → External Editing → Additional External Editor: Application = Director, File Format TIFF, Colour Space ProPhoto RGB (or Adobe RGB), Bit Depth 16 bits/component, Resolution 300; save it as a preset (e.g. "Director"). Then right-click a photo → Edit In → Director, choose Edit a Copy with Lightroom Adjustments. Director opens it in Retouch; fix it, pick the version and press **Send back to Lightroom**. That replaces the `-Edit.tif` Lightroom made (Director keeps a copy of it as received), and Lightroom shows the fix stacked with your NEF.
+
 Versions live in `~/Library/Application Support/Director/retouch/`; keys in `providers.json` beside the database.
 
 ## Where things live
