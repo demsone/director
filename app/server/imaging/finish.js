@@ -28,7 +28,7 @@ export function houseFormat(sourcePath) {
   return 'tiff16';
 }
 
-async function dpiOf(file) {
+export async function dpiOf(file) {
   try {
     const out = (await sips(['-g', 'dpiWidth', file])).stdout;
     const v = Number(/dpiWidth:\s*([\d.]+)/.exec(out)?.[1]);

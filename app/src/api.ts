@@ -291,8 +291,24 @@ export interface StreamHandlers {
   signal?: AbortSignal;
 }
 
-/** POSTs to an SSE endpoint and resolves with the final text and model. */
-export async function streamRequest(url: string, body: unknown, h: StreamHandlers = {}): Promise<{ text: string; model: string }> {
+export interface ResponseUsage {
+  id: string;
+  model: string;
+  effort: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number;
+  createdAt: string;
+}
+
+export interface LoggedResponse extends ResponseUsage {
+  kind: string;
+  sourceIds: string[];
+  text: string;
+}
+
+/** POSTs to an SSE endpoint and resolves with the final text, model and usage. */
+export async function streamRequest(url: string, body: unknown, h: StreamHandlers = {}): Promise<{ text: string; model: string; usage?: ResponseUsage }> {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -306,7 +322,7 @@ export async function streamRequest(url: string, body: unknown, h: StreamHandler
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let result: { text: string; model: string } | null = null;
+  let result: { text: string; model: string; usage?: ResponseUsage } | null = null;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -320,7 +336,7 @@ export async function streamRequest(url: string, body: unknown, h: StreamHandler
       if (msg.error) throw new Error(msg.error);
       if (msg.delta) h.onDelta?.(msg.delta);
       if (msg.reasoning) h.onReasoning?.(msg.reasoning);
-      if (msg.done) result = { text: msg.text, model: msg.model };
+      if (msg.done) result = { text: msg.text, model: msg.model, usage: msg.usage };
     }
   }
   if (!result) throw new Error('The response ended unexpectedly.');
@@ -347,7 +363,7 @@ export function formatBytes(n: number) {
 }
 
 // ---------- Retouch (darkroom fixes with AI image services) ----------
-export type RetouchTool = 'sharpen' | 'denoise' | 'dust' | 'spots' | 'fringe' | 'tones' | 'straighten' | 'restore'
+export type RetouchTool = 'refocus' | 'sharpen' | 'denoise' | 'dust' | 'spots' | 'fringe' | 'tones' | 'straighten' | 'restore'
   | 'fix' | 'mask' | 'upscale' | 'print' | 'background';
 
 export interface RetouchAdvice {
@@ -357,6 +373,15 @@ export interface RetouchAdvice {
 }
 
 export interface PrintSize { id: string; label: string; pixels: number }
+
+export interface RefocusStatus {
+  ready: boolean;
+  python: boolean;
+  weights: boolean;
+  setup: { running: boolean; step: string; error: string };
+  dir: string;
+  downloadMb: number;
+}
 
 export interface RetouchVersion {
   id: string;

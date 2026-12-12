@@ -1,5 +1,5 @@
-// ChatGPT through the Codex app on this Mac (Diego's ChatGPT plan, no API key). Director runs
-// `codex exec` with the chosen model (Sol 5.6 or Astra 6.2) and reasoning effort; Codex's own
+// ChatGPT through Codex on this Mac (Diego's ChatGPT plan, no API key). Director runs
+// `codex exec` with Astra 6.3 at Medium or High reasoning effort. For pictures, Codex's own
 // image tool makes the picture and saves it under ~/.codex/generated_images/<thread>/, where Director
 // collects it. Reference images are attached with --image. Codex runs read-only in an empty
 // folder: it cannot change your photos.
@@ -8,23 +8,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { ServiceError } from './venice.js';
-// The two approved ChatGPT image profiles (same as MISE): Sol 5.6 High and Astra 6.2 Medium.
-const CODEX_IMAGE_PROFILES = [
-  { id: 'sol-high', name: 'Sol 5.6 High', model: 'gpt-5.6-sol', effort: 'high' },
-  { id: 'astra-medium', name: 'Astra 6.2 Medium', model: 'gpt-6.2-astra', effort: 'medium' },
-];
 
-// The two approved ChatGPT image profiles (v1.03): Sol 5.6 High and Astra 6.2 Medium. The model
-// fixes the effort, so a picture is always made with one of exactly these two.
-export const CODEX_MODELS = CODEX_IMAGE_PROFILES.map(p => ({ id: p.model, name: p.name, effort: p.effort, profile: p.id }));
-export const CODEX_EFFORTS = ['medium', 'high'];
-export const effortFor = model => (CODEX_IMAGE_PROFILES.find(p => p.model === model) || CODEX_IMAGE_PROFILES[0]).effort;
+export const CODEX_MODELS = [
+  { id: 'gpt-6.3-astra:medium', name: 'ChatGPT Astra 6.3 Medium', model: 'gpt-6.3-astra', effort: 'medium' },
+  { id: 'gpt-6.3-astra:high', name: 'ChatGPT Astra 6.3 High', model: 'gpt-6.3-astra', effort: 'high' },
+];
+export const codexProfile = (id) => CODEX_MODELS.find((m) => m.id === id);
 const TIMEOUT_MS = 12 * 60 * 1000;
 
-// Where the codex command is: a saved path, or the usual install places.
+// Where the codex command is: a saved path, the copy inside the ChatGPT app (kept up to date with
+// the newest models), or the usual install places.
 export async function findCodex(saved) {
   const home = os.homedir();
-  const candidates = [saved, '/opt/homebrew/bin/codex', '/usr/local/bin/codex', path.join(home, '.local/bin/codex')].filter(Boolean);
+  const candidates = [saved, '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', '/opt/homebrew/bin/codex', '/usr/local/bin/codex', path.join(home, '.local/bin/codex')].filter(Boolean);
   try {
     const nvm = path.join(home, '.nvm/versions/node');
     for (const v of (await fs.readdir(nvm)).sort().reverse()) candidates.push(path.join(nvm, v, 'bin/codex'));
@@ -66,7 +62,7 @@ export function failure(ev, err) {
 
 export function codexClient({ codexPath, codexHome = path.join(os.homedir(), '.codex') }) {
   if (!codexPath) throw new ServiceError('CODEX_MISSING', 'Codex was not found on this Mac. Install the Codex app (or CLI) and sign in, or set its path in Settings → Image Services.', 400);
-  const base = (model, effort) => ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-m', model, '-c', `model_reasoning_effort="${CODEX_EFFORTS.includes(effort) ? effort : 'medium'}"`];
+  const base = (model, effort) => ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-m', model, '-c', `model_reasoning_effort="${effort}"`];
   const workdir = () => fs.mkdtemp(path.join(os.tmpdir(), 'director-codex-'));
 
   return {
@@ -96,16 +92,25 @@ export function codexClient({ codexPath, codexHome = path.join(os.homedir(), '.c
         await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
       }
     },
-    async chat({ model, effort, system, user, signal }) {
+    // A written answer about the attached photos, with Codex's token counts.
+    async answer({ model, effort, prompt, images = [], signal }) {
       const cwd = await workdir();
       try {
+        const files = [];
+        for (const [n, img] of images.entries()) {
+          const file = path.join(cwd, `image-${n + 1}.${img.mime === 'image/png' ? 'png' : 'jpg'}`);
+          await fs.writeFile(file, img.bytes);
+          files.push(file);
+        }
         const outFile = path.join(cwd, 'reply.txt');
-        const args = [...base(model, effort), '-o', outFile, `${system}\n\nDo not run shell commands or use tools. Reply with the prompt text only.\n\n${user}`];
+        const args = [...base(model, effort), '-o', outFile, `Do not run shell commands, read or write files, or use tools. Answer in text only.\n\n${prompt}`, ...files.flatMap((f) => ['-i', f])];
         const { out, err } = await run(codexPath, args, { signal, cwd });
+        const ev = events(out);
         let text = '';
         try { text = (await fs.readFile(outFile, 'utf8')).trim(); } catch { /* none */ }
-        if (!text) throw failure(events(out), err);
-        return text;
+        if (!text) throw failure(ev, err);
+        const usage = ev.find((e) => e.type === 'turn.completed')?.usage || {};
+        return { text, inputTokens: usage.input_tokens ?? null, outputTokens: usage.output_tokens ?? null };
       } finally {
         await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
       }

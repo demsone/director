@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, FILES_DIR } from './db.js';
+import { db, FILES_DIR, logResponse } from './db.js';
+import { codexClient, codexProfile, findCodex } from './imaging/codex.js';
 
 export function normaliseEndpoint(endpoint) {
   let e = String(endpoint || '').trim().replace(/\/+$/, '');
@@ -97,9 +98,10 @@ function stripThink(text) {
 
 /**
  * Streams an OpenAI-compatible chat completion to an Express response as SSE.
- * Emits {delta}, {reasoning}, {done, text, model} or {error}.
+ * Emits {delta}, {reasoning}, {done, text, model, usage} or {error}. ChatGPT models go through Codex.
  */
-export async function streamCompletion(res, { endpoint, model, messages, temperature = 0.7 }) {
+export async function streamCompletion(res, { settings, model, messages, kind, sourceIds = [], temperature = 0.7 }) {
+  const endpoint = settings.endpoint;
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -111,7 +113,14 @@ export async function streamCompletion(res, { endpoint, model, messages, tempera
 
   let full = '';
   let inThink = false;
+  let localUsage = null;
   try {
+    if (codexProfile(model)) {
+      const { text, usage } = await answerChatGPT({ model, messages, kind, sourceIds, signal: ctrl.signal });
+      send({ delta: text });
+      send({ done: true, text, model, usage });
+      return;
+    }
     const upstream = await fetch(`${normaliseEndpoint(endpoint)}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -136,6 +145,7 @@ export async function streamCompletion(res, { endpoint, model, messages, tempera
         let json;
         try { json = JSON.parse(payload); } catch { continue; }
         if (json.error) throw new Error(json.error.message || String(json.error));
+        if (json.usage) localUsage = json.usage;
         const d = json.choices?.[0]?.delta || {};
         const reasoning = d.reasoning_content || d.reasoning;
         if (reasoning) send({ reasoning });
@@ -160,7 +170,7 @@ export async function streamCompletion(res, { endpoint, model, messages, tempera
     }
     const text = stripThink(full);
     if (!text) throw new Error('The model returned an empty response.');
-    send({ done: true, text, model });
+    send({ done: true, text, model, usage: logResponse({ kind, sourceIds, text, ...fromLocalUsage(model, localUsage) }) });
   } catch (e) {
     if (ctrl.signal.aborted) return;
     send({ error: friendlyError(e) });
@@ -169,7 +179,35 @@ export async function streamCompletion(res, { endpoint, model, messages, tempera
   }
 }
 
-export async function completeJson({ endpoint, model, messages, schema }) {
+function fromLocalUsage(model, u) {
+  return { model, effort: '', inputTokens: u?.prompt_tokens ?? null, outputTokens: u?.completion_tokens ?? null, costUsd: 0 };
+}
+
+let codexPath;
+
+/** One ChatGPT answer through Codex: the conversation becomes one prompt, its photos are attached in order. */
+async function answerChatGPT({ model, messages, kind, sourceIds, signal }) {
+  const { model: codexModel, effort } = codexProfile(model);
+  codexPath ??= await findCodex();
+  const images = [];
+  const textOf = (content) => (typeof content === 'string' ? content : content.map((p) => {
+    if (p.type !== 'image_url') return p.text;
+    const [, mime, data] = p.image_url.url.match(/^data:([^;]+);base64,(.*)$/);
+    images.push({ mime, bytes: Buffer.from(data, 'base64') });
+    return `[Attached image ${images.length}]`;
+  }).join('\n'));
+  const system = messages.filter((m) => m.role === 'system').map((m) => textOf(m.content)).join('\n\n');
+  const turns = messages.filter((m) => m.role !== 'system');
+  const conversation = turns.length === 1 ? textOf(turns[0].content)
+    : turns.map((m) => `${m.role === 'assistant' ? 'Director' : 'User'}:\n${textOf(m.content)}`).join('\n\n') + '\n\nReply as Director to the last User message.';
+  const r = await codexClient({ codexPath }).answer({ model: codexModel, effort, prompt: `${system}\n\n${conversation}`, images, signal });
+  return { text: r.text, usage: logResponse({ kind, sourceIds, text: r.text, model, effort, inputTokens: r.inputTokens, outputTokens: r.outputTokens, costUsd: 0 }) };
+}
+
+/** Resolves with {text, usage}. ChatGPT models get the schema as an instruction only; callers parse leniently. */
+export async function completeJson({ settings, model, messages, schema, kind, sourceIds = [] }) {
+  if (codexProfile(model)) return answerChatGPT({ model, messages, kind, sourceIds });
+  const endpoint = settings.endpoint;
   const base = { model, messages, temperature: 0.4, stream: false };
   const url = `${normaliseEndpoint(endpoint)}/v1/chat/completions`;
   let res = await fetch(url, {
@@ -187,7 +225,7 @@ export async function completeJson({ endpoint, model, messages, schema }) {
   }
   const json = await res.json();
   const text = stripThink(json.choices?.[0]?.message?.content || '');
-  return text;
+  return { text, usage: logResponse({ kind, sourceIds, text, ...fromLocalUsage(model, json.usage) }) };
 }
 
 function describeUpstreamError(status, body) {

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { useApp } from '../store';
-import { api, formatBytes, formatDate, type AgentToken, type ShopInfo, type StorageInfo, type ImageServiceSettings } from '../api';
+import { api, formatBytes, formatDate, type AgentToken, type ShopInfo, type StorageInfo, type ImageServiceSettings, type LoggedResponse } from '../api';
 import { TopBar, Header } from '../components/Shell';
 import { Select, type Option } from '../components/Select';
 import { Icon } from '../components/Icon';
@@ -64,7 +64,7 @@ export default function Settings() {
               </button>
             ))}
           </nav>
-          {section === 'models' && <ModelsSection />}
+          {section === 'models' && <div className="settings-box"><ModelsSection /><ResponseLog /></div>}
           {section === 'personalisation' && <PersonalisationSection />}
           {section === 'appearance' && <AppearanceSection />}
           {section === 'contact-sheets' && <ContactSheetsSection />}
@@ -84,6 +84,11 @@ function ModelsSection() {
   const [loadError, setLoadError] = useState('');
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [chatgptModels, setChatgptModels] = useState<{ id: string; name: string }[]>([]);
+
+  useEffect(() => {
+    api.get<{ models: { id: string; name: string }[] }>('/api/chatgpt/models').then((r) => setChatgptModels(r.models)).catch(() => setChatgptModels([]));
+  }, []);
 
   useEffect(() => { if (settings) setEndpoint(settings.endpoint); }, [settings?.endpoint]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -98,8 +103,9 @@ function ModelsSection() {
 
   const options = (current: string): Option[] => {
     const list = models.map((m) => ({ value: m, label: m }));
-    if (current && !models.includes(current)) list.unshift({ value: current, label: `${current} (not available)` });
-    return [{ value: '', label: 'Automatic (first available model)' }, ...list];
+    const chatgpt = chatgptModels.map((m) => ({ value: m.id, label: m.name }));
+    if (current && !models.includes(current) && !chatgptModels.some((m) => m.id === current)) list.unshift({ value: current, label: `${current} (not available)` });
+    return [{ value: '', label: 'Automatic (first available model)' }, ...list, ...chatgpt];
   };
 
   const commitEndpoint = () => {
@@ -133,7 +139,7 @@ function ModelsSection() {
         <Row title="Default compare model" caption="Model used for 2–6 source comparisons.">
           <Select value={settings.compareModel} options={options(settings.compareModel)} size="h52" primaryText onChange={(v) => updateSettings({ compareModel: v })} ariaLabel="Default compare model" />
         </Row>
-        <Row title="Vision model" caption="Local model that can read images.">
+        <Row title="Vision model" caption="Model that reads photos for Retouch's Ask Director.">
           <Select value={settings.visionModel} options={options(settings.visionModel)} size="h52" primaryText onChange={(v) => updateSettings({ visionModel: v })} ariaLabel="Vision model" />
         </Row>
         <Row title="Local server URL" caption="OpenAI-compatible LM Studio endpoint.">
@@ -161,6 +167,43 @@ function ModelsSection() {
         )}
       </div>
     </div>
+  );
+}
+
+function ResponseLog() {
+  const [rows, setRows] = useState<LoggedResponse[]>([]);
+  const [open, setOpen] = useState<string | null>(null);
+  useEffect(() => {
+    api.get<{ responses: LoggedResponse[] }>('/api/responses?limit=50').then((r) => setRows(r.responses)).catch(() => setRows([]));
+  }, []);
+  const tokens = (n: number | null) => (n == null ? '–' : n.toLocaleString());
+  return (
+    <Section title="Response log" desc="Every answer with its model, effort and tokens, so you can compare models on the same photo. ChatGPT answers are included in your ChatGPT plan.">
+      {rows.length === 0 && <div className="mono-13">No responses yet.</div>}
+      {rows.length > 0 && (
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+          <thead>
+            <tr style={{ textAlign: 'left' }}><th>When</th><th>Task</th><th>Model</th><th>Effort</th><th>In</th><th>Out</th><th>Cost</th></tr>
+          </thead>
+          <tbody>
+            {rows.flatMap((r) => [
+              <tr key={r.id} onClick={() => setOpen(open === r.id ? null : r.id)} style={{ cursor: 'pointer' }}>
+                <td>{formatDate(r.createdAt)} {r.createdAt.slice(11, 16)}</td>
+                <td>{r.kind}</td>
+                <td>{r.model}</td>
+                <td>{r.effort || 'default'}</td>
+                <td>{tokens(r.inputTokens)}</td>
+                <td>{tokens(r.outputTokens)}</td>
+                <td>{r.costUsd ? `$${r.costUsd.toFixed(4)}` : '$0'}</td>
+              </tr>,
+              ...(open === r.id ? [
+                <tr key={`${r.id}-text`}><td colSpan={7}><div className="output-text" style={{ whiteSpace: 'pre-wrap', padding: '8px 0' }}>{r.text}</div></td></tr>,
+              ] : []),
+            ])}
+          </tbody>
+        </table>
+      )}
+    </Section>
   );
 }
 

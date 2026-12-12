@@ -17,10 +17,11 @@ import { db, now, newId, DATA_DIR, FILES_DIR, transaction, getSettings } from '.
 import { resolveModel, imagePart, completeJson, friendlyError } from './llm.js';
 import { linkFile } from './routes.js';
 import { veniceClient, priceOf, ServiceError } from './imaging/venice.js';
-import { codexClient, findCodex, CODEX_MODELS, effortFor } from './imaging/codex.js';
+import { codexClient, findCodex, CODEX_MODELS, codexProfile } from './imaging/codex.js';
 import { customClient } from './imaging/custom.js';
 import { pixelSize } from './imaging/match-size.js';
 import { finishPicture, SRGB } from './imaging/finish.js';
+import { refocus, refocusStatus, startRefocusSetup, BLUR_SIZES } from './imaging/refocus.js';
 
 const run = promisify(execFile);
 export const RETOUCH_DIR = path.join(DATA_DIR, 'retouch');
@@ -66,6 +67,7 @@ for (const col of ['return_path', 'returned_at']) {
 
 // ---------------------------------------------------------------- the fixes
 export const TOOLS = {
+  refocus: { label: 'Refocus', working: 'Refocusing on this Mac', sameSize: false, suffix: 'refocused' },
   sharpen: { label: 'Sharpen', working: 'Sharpening', sameSize: true, suffix: 'sharpened' },
   denoise: { label: 'Denoise', working: 'Denoising', sameSize: true, suffix: 'denoised' },
   dust: { label: 'Dust & Scratches', working: 'Cleaning dust and scratches', sameSize: true, suffix: 'cleaned' },
@@ -97,8 +99,11 @@ export const PRINT_SIZES = {
 const PPI = 300;
 
 // Sharpen: an AI restoration of a soft or blurred photograph, not a sharpening filter.
-export const SHARPEN_PROMPT = 'Restore this photograph\'s focus. It is soft or slightly blurred (lens blur, missed focus, camera shake or subject motion). Make the same photograph sharp and clear: recover the fine detail in edges, textures, faces, eyes, hair, foliage, fabric and lettering as faithfully as the picture allows. Keep everything else exactly as it is: the framing and crop, composition, every subject and object, expressions, colours, tones, light, shadows, depth of field in the background and mood. Do not add, remove, restyle or move anything; do not beautify, smooth skin, change faces or invent detail the original does not suggest. No over-sharpening: no halos, no ringing, no blocky or crunchy artefacts, no plastic look; keep the natural film or sensor grain. One single photograph with the same aspect ratio.';
-const KEEP = 'Keep everything else exactly as it is: the framing and crop, composition, every subject and object, expressions, colours, tones, light, shadows and mood. Do not add, remove, restyle or move anything; do not beautify, smooth skin, change faces or invent detail the original does not suggest. One single photograph with the same aspect ratio.';
+export const SHARPEN_PROMPT = 'This is a real photograph that is very slightly out of focus (the focus ring was turned a fraction too far). Your only job is to remove that slight focus blur, the way a perfect deconvolution would: the same pixels, a little crisper. This is NOT a retouch, beauty edit or re-render.\n\n'
+  + 'THE FACE AND EYES ARE LOCKED. Do not redraw, reshape, enlarge, brighten, recolour, whiten or "fix" the eyes, irises, pupils, eyelids, lashes, brows, gaze direction, catchlights, makeup, lips, nose, skin or face shape. Do not change the expression. If in doubt, leave the face as it is; a slightly soft eye is far better than a different eye. Do not smooth or retouch skin; keep every pore, mark and hair.\n\n'
+  + 'Keep everything else exactly as it is: the framing and crop, the composition, every subject and object, the exact colours, white balance, saturation, contrast and brightness (do not add contrast or saturation), the light and shadows, the background blur and the mood. Fabric patterns, text, tiles and other repeating detail must keep their exact shape, spacing and colour: never invent a new pattern. Do not add, remove, restyle or move anything.\n\n'
+  + 'Sharpen gently: no halos, no ringing, no crunchy or over-sharpened texture, no plastic or painted look, no HDR look; keep the natural sensor grain. One single photograph with the same aspect ratio.';
+const KEEP = 'Keep everything else exactly as it is: the framing and crop, composition, every subject and object, expressions, colours, tones, light, shadows and mood. Do not add, remove, restyle or move anything; do not beautify, smooth skin, change faces, eyes or expressions, or invent detail the original does not suggest. Do not change contrast, saturation or white balance. One single photograph with the same aspect ratio.';
 const PRESETS = {
   sharpen: SHARPEN_PROMPT,
   denoise: `Remove the digital noise from this photograph (high-ISO luminance and colour noise, blotchy shadows). Keep real texture and fine detail: hair, skin pores, fabric, foliage and edges must stay crisp, not smeared or waxy. Keep a fine, natural, even grain so it still looks like a photograph. ${KEEP}`,
@@ -113,7 +118,7 @@ const FIX_PROMPT = (note) => `This is a finished photograph. Make only this fix:
 const MASK_PROMPT = (note) => `Image 2 is a mask. Change only the area that is white in image 2; keep everything else in image 1 exactly as it is, pixel for pixel. Blend the change seamlessly, matching the surrounding light, colour and grain. Fix: ${note}`;
 
 // ---------------------------------------------------------------- image services
-const DEFAULTS = { venice: { apiKey: '', safeMode: true, includedModels: '' }, codex: { path: '', model: 'gpt-5.6-sol' }, custom: [] };
+const DEFAULTS = { venice: { apiKey: '', safeMode: true, includedModels: '' }, codex: { path: '', model: 'gpt-6.3-astra:medium' }, custom: [] };
 const hint = (key) => (key ? `••••${key.slice(-4)}` : '');
 const text = (v, max = 400) => String(v ?? '').trim().slice(0, max);
 
@@ -129,7 +134,7 @@ class Services {
       const saved = JSON.parse(await fsp.readFile(PROVIDERS_FILE, 'utf8'));
       this.config = {
         venice: { ...DEFAULTS.venice, ...saved.venice },
-        codex: { ...DEFAULTS.codex, ...saved.codex },
+        codex: { ...DEFAULTS.codex, ...saved.codex, model: codexProfile(saved.codex?.model) ? saved.codex.model : DEFAULTS.codex.model },
         custom: Array.isArray(saved.custom) ? saved.custom : [],
       };
     } catch (err) {
@@ -168,7 +173,7 @@ class Services {
     }
     if (patch.codex) {
       if ('model' in patch.codex) {
-        if (!CODEX_MODELS.some((m) => m.id === patch.codex.model)) throw new ServiceError('BAD_MODEL', 'ChatGPT pictures use Sol 5.6 High or Astra 6.2 Medium.', 400);
+        if (!CODEX_MODELS.some((m) => m.id === patch.codex.model)) throw new ServiceError('BAD_MODEL', 'ChatGPT pictures use Astra 6.3 Medium or High.', 400);
         c.codex.model = patch.codex.model;
       }
       if ('path' in patch.codex) {
@@ -201,7 +206,7 @@ class Services {
     if (saved.venice?.apiKey) c.venice = { ...c.venice, apiKey: saved.venice.apiKey, safeMode: saved.venice.safeMode !== false, includedModels: saved.venice.includedModels || '' };
     if (saved.codex) {
       if (saved.codex.path) c.codex.path = saved.codex.path;
-      if (CODEX_MODELS.some((m) => m.id === saved.codex.model)) c.codex.model = saved.codex.model;
+      if (codexProfile(saved.codex.model)) c.codex.model = saved.codex.model;
     }
     if (Array.isArray(saved.custom) && saved.custom.length) c.custom = saved.custom;
     this.cache.clear();
@@ -348,11 +353,12 @@ function startJob(input) {
   const service = String(input.service || '');
   if (VENICE_ONLY.includes(tool) && service !== 'venice') throw new ServiceError('NOT_SUPPORTED', `${TOOLS[tool].label} needs Venice.`, 400);
   if (tool === 'print' && !PRINT_SIZES[input.printSize]) throw new ServiceError('NO_SIZE', 'Choose a print size.', 400);
+  if (tool === 'refocus' && !refocusStatus().ready) throw new ServiceError('REFOCUS_NOT_SET_UP', 'Refocus is not set up yet. Use Set up Refocus first.', 400);
   const id = newId();
   const abort = new AbortController();
   const scale = Number(input.scale) === 4 ? 4 : 2;
   const job = {
-    id, photoId: photo.id, tool, service, model: input.model || '', status: 'running',
+    id, photoId: photo.id, tool, service: tool === 'refocus' ? 'local' : service, model: input.model || '', status: 'running',
     label: tool === 'upscale' ? `Upscaling ${scale}×` : tool === 'print' ? `Making it print ready (${PRINT_SIZES[input.printSize].label})` : TOOLS[tool].working,
     startedAt: now(), finishedAt: null, error: null, versionId: null, abort,
   };
@@ -418,7 +424,15 @@ async function execute(job, input) {
   let printed = null;
   const temp = [];
   try {
-    if (tool === 'print') {
+    if (tool === 'refocus') {
+      const blur = BLUR_SIZES[input.blur] ? input.blur : 'normal';
+      const strength = Math.min(1.5, Math.max(0.25, Number(input.strength) || 1));
+      const base = job.label;
+      const r = await refocus({ sourcePath, strength, blur, signal, onProgress: (f) => { job.label = `${base} (${Math.round(f * 100)}%)`; } });
+      job.label = base;
+      model = `Restormer defocus · ${BLUR_SIZES[blur].label.toLowerCase()} blur · strength ${Math.round(strength * 100)}%`;
+      printed = { bytes: r.bytes, ext: r.ext, serviceSize: '', savedSize: r.savedSize, model, costUsd: null };
+    } else if (tool === 'print') {
       printed = await printReady(job, input, preview, temp);
       ({ model, costUsd } = printed);
     } else if (job.service === 'venice') {
@@ -444,9 +458,9 @@ async function execute(job, input) {
         picture = (await v.edit({ model, images, prompt, safeMode })).images[0];
       }
     } else if (job.service === 'codex') {
-      model = CODEX_MODELS.some((m) => m.id === model) ? model : services.config.codex.model;
+      model = codexProfile(model) ? model : services.config.codex.model;
       const src = await sipsJpeg(preview, 2048); temp.push(src);
-      picture = (await services.codex().generate({ model, effort: effortFor(model), prompt, images: [src.file], signal })).images[0];
+      picture = (await services.codex().generate({ model: codexProfile(model).model, effort: codexProfile(model).effort, prompt, images: [src.file], signal })).images[0];
     } else if (job.service.startsWith('custom-')) {
       if (!model) throw new ServiceError('NO_MODEL', 'Choose a model for this service.', 400);
       const src = await sipsJpeg(preview, 2048); temp.push(src);
@@ -463,7 +477,7 @@ async function execute(job, input) {
     let serviceSize = printed ? printed.serviceSize : ''; let savedSize = printed ? printed.savedSize : '';
     // Fixes come back at exactly the source's pixel size; raw and TIFF sources as 16-bit TIFF,
     // in the source's colour profile. Upscales keep their new size. A cut-out stays PNG (transparency).
-    if (TOOLS[tool].sameSize || tool === 'upscale') {
+    if (!printed && (TOOLS[tool].sameSize || tool === 'upscale')) {
       const m = await finishPicture({ bytes: picture.bytes, sourcePath, fit: tool === 'upscale' ? 'none' : 'match' });
       bytes = m.bytes; ext = m.ext; serviceSize = m.serviceSize; savedSize = m.savedSize;
     }
@@ -624,7 +638,8 @@ retouchApi.post('/retouch/reveal', wrap(async (req, res) => {
 
 // Ask Director: the local vision model looks at the photo and says which fixes it needs.
 const ADVICE_TOOLS = {
-  sharpen: 'soft focus, lens blur, missed focus or camera shake',
+  refocus: 'slightly soft focus or a small focus miss (free, on this Mac, never changes faces)',
+  sharpen: 'clearly blurred: lens blur, missed focus or camera shake too strong for refocus',
   denoise: 'visible digital noise (high ISO), blotchy shadows',
   dust: 'dust, hairs or scratches from a film or print scan',
   spots: 'sensor dust spots: soft dark blobs in skies or plain areas',
@@ -659,8 +674,8 @@ retouchApi.post('/retouch/photos/:id/advise', wrap(async (req, res) => {
   ].join('\n');
   try {
     const model = await resolveModel(settings.endpoint, settings.visionModel);
-    const text = await completeJson({
-      endpoint: settings.endpoint, model, schema,
+    const { text } = await completeJson({
+      settings, model, schema, kind: 'retouch-advice', sourceIds: [fileId],
       messages: [{ role: 'system', content: system }, { role: 'user', content: [{ type: 'text', text: `What needs fixing in this photograph${pixels ? ` (the file is ${pixels})` : ''}?` }, imagePart(fileId)] }],
     });
     const json = JSON.parse((String(text).match(/\{[\s\S]*\}/) || ['{}'])[0]);
@@ -672,6 +687,9 @@ retouchApi.post('/retouch/photos/:id/advise', wrap(async (req, res) => {
     res.status(502).json({ error: e instanceof SyntaxError ? 'The model did not answer in the expected form. Try again.' : friendlyError(e) });
   }
 }));
+
+retouchApi.get('/retouch/refocus', (req, res) => res.json(refocusStatus()));
+retouchApi.post('/retouch/refocus/setup', (req, res) => res.json(startRefocusSetup()));
 
 retouchApi.get('/retouch/print-sizes', (req, res) => res.json(Object.entries(PRINT_SIZES).map(([id, s]) => ({ id, label: s.label, pixels: Math.round(s.inches * PPI) }))));
 

@@ -28,17 +28,21 @@ Agents can read sheets, look at photos and submit reviews or re-checks. They can
 
 Retouch fixes a photograph with AI image services, built from MISE Studio's "This picture". It never regenerates the scene.
 
-- **Focus & noise:** Sharpen (AI focus restoration), Denoise.
+- **Focus & noise:** Refocus (free, on this Mac), Sharpen (AI focus restoration through a service), Denoise.
 - **Clean up:** Dust & Scratches (film scans), Sensor Spots (found automatically), Fix Fringing, Paint & Fix (paint an area, say what to do).
 - **Tone & shape:** Highlights / Shadows, Straighten / Perspective, Restore Old Photo.
 - **Your words:** Fix (one fix in plain words).
-- **Size & output:** Upscale 2×/4×, Print Ready (exact pixels for 8×10 to A1 at 300 ppi; large photos are resized free on this Mac, small ones are first AI-upscaled with Venice), Remove Background.
+- **Size & output:** Upscale 2×/4× (Venice), Print Ready (exact pixels for 8×10 to A1 at 300 ppi; large photos are resized free on this Mac, small ones are first AI-upscaled with Venice), Remove Background.
 - **Ask Director:** the local vision model (Settings → Model) looks at the photo and suggests fixes; click one to select it.
 - **Send to Darkroom:** opens the photo or a version in Director for photography feedback.
 
 1. **Settings → Image Services:** use **Copy MISE's settings**, or paste a Venice key. ChatGPT through Codex works with no key if Codex is signed in.
 2. **Retouch → Add photos…** links photos from Finder in place. Originals are never changed.
 3. Each fix is a new version (Sharpen, Fix and Paint & Fix keep the exact pixel size and format). Pick a version on the strip to fix it further, compare **Before / After**, check at **100%**, then **Save next to original** (never overwrites).
+
+**Refocus** is for a small focus miss. It runs Restormer's defocus-deblurring model (MIT licence, trained on real in-focus/out-of-focus pairs) on the Mac's GPU, at full resolution, in 16 bits. It undoes the blur and redraws nothing, so eyes, faces and patterns cannot change; the gain is real but modest. **How soft is it?**: Normal (start here) works at the model's own scale (about 1680 px), Slight at twice that, Strong smaller; Strength 25–150%. About 30 s for a 16 MP photo. One-time setup from Retouch (**Set up Refocus**): the model (105 MB, from the authors' GitHub release) and PyTorch, kept in `~/Library/Application Support/Director/refocus/`; after that it works offline. Sharpen goes through an image service that redraws the photo from a 2048 px copy: stronger, but faces and fine patterns can drift.
+
+**Upscaling a raw file:** use Lightroom's Enhance → Super Resolution (free, 2×, keeps the raw editable as a DNG). Venice's upscaler works from a 2048 px copy (up to 4096 px). A local Real-ESRGAN upscaler was tried and removed: its textures came out smooth and plastic. ChatGPT cannot upscale: its image tool returns at most about 1536 px.
 
 **Zoom:** scroll to zoom where the pointer is, drag to move. ⌘+ / ⌘− step, ⌘0 fit, ⌘1 or Z 100% (one photo pixel per screen pixel), 5 = 50%, 2 = 200%, arrows move, double-click toggles fit / 100%. Before / After keeps both sides locked at any zoom; `\` flips between them. The full-size file is shown when zoomed (NEF and TIFF are rendered once to a full-size copy for viewing).
 

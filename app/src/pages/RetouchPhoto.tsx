@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import {
   api, fileUrl, formatDate, formatUsd,
-  type ImageService, type PrintSize, type RetouchAdvice, type RetouchJob, type RetouchPhoto, type RetouchTool, type RetouchVersion,
+  type ImageService, type PrintSize, type RefocusStatus, type RetouchAdvice, type RetouchJob, type RetouchPhoto, type RetouchTool, type RetouchVersion,
 } from '../api';
 import { TopBar, Header } from '../components/Shell';
 import { Select } from '../components/Select';
@@ -10,13 +10,15 @@ import { useApp, emptyFeedback } from '../store';
 import { ZoomStage, drawStrokes, type Stroke } from '../components/ZoomStage';
 
 type Mode = 'view' | 'compare' | 'mask';
-interface ToolDef { id: RetouchTool; group: string; label: string; button: string; desc: string; note?: { label: string; placeholder: string; required: boolean }; scale?: 2 | 4; model: boolean }
+interface ToolDef { id: RetouchTool; group: string; label: string; button: string; desc: string; note?: { label: string; placeholder: string; required: boolean }; scale?: 2 | 4; model: boolean; local?: boolean }
 
 const SAME = 'Saved at the exact pixel size and format of the one it was made from.';
 const ADD_NOTE = { label: 'Anything to add (optional)', required: false };
 const TOOLS: ToolDef[] = [
+  { id: 'refocus', group: 'Focus & noise', label: 'Refocus', button: 'Refocus', model: false, local: true,
+    desc: `For a small focus miss. Runs free on this Mac at full resolution and undoes the blur without redrawing anything, so eyes, faces and patterns cannot change. Subtler than Sharpen, but honest. ${SAME}` },
   { id: 'sharpen', group: 'Focus & noise', label: 'Sharpen', button: 'Sharpen', model: true,
-    desc: `AI focus restoration for a soft or slightly blurred shot (lens blur, missed focus, shake). Not a sharpening filter: the same photograph, made clear. ${SAME}`,
+    desc: `AI focus restoration through an image service for a clearly blurred shot. The service redraws the photo from a 2048 px copy: stronger, but eyes, faces and fine patterns can change. For a small miss use Refocus. ${SAME}`,
     note: { ...ADD_NOTE, placeholder: 'e.g. focus on the eyes; the background should stay soft' } },
   { id: 'denoise', group: 'Focus & noise', label: 'Denoise', button: 'Denoise', model: true,
     desc: `Removes high-ISO noise and blotchy shadows, keeps real texture and a fine natural grain. ${SAME}`,
@@ -45,7 +47,7 @@ const TOOLS: ToolDef[] = [
   { id: 'fix', group: 'Your words', label: 'Fix', button: 'Fix…', model: true,
     desc: `Describe one fix in plain words. Everything else in the photograph stays as it is. ${SAME}`,
     note: { label: 'What to fix', placeholder: 'e.g. remove the exit sign above the door', required: true } },
-  { id: 'upscale', group: 'Size & output', label: 'Upscale 2×', button: 'Upscale 2×', scale: 2, model: false, desc: 'AI upscale to twice the pixel size. Works from a 2048 px copy, so it suits small files. Uses Venice.' },
+  { id: 'upscale', group: 'Size & output', label: 'Upscale 2×', button: 'Upscale 2×', scale: 2, model: false, desc: 'AI upscale to twice the pixel size. Works from a 2048 px copy, so it suits small files. Uses Venice. For a raw file, Lightroom\'s Enhance → Super Resolution is free and keeps the raw.' },
   { id: 'upscale', group: 'Size & output', label: 'Upscale 4×', button: 'Upscale 4×', scale: 4, model: false, desc: 'AI upscale to four times the pixel size, from a 1024 px copy. Uses Venice.' },
   { id: 'print', group: 'Size & output', label: 'Print Ready', button: 'Print Ready', model: false,
     desc: 'The exact pixel size for a print at 300 ppi, with 300 ppi written into the file. Large photos are resized on this Mac (free); a small one is first enlarged with Venice\'s AI upscaler.' },
@@ -54,6 +56,7 @@ const TOOLS: ToolDef[] = [
 const GROUPS = [...new Set(TOOLS.map((t) => t.group))];
 const toolKey = (t: ToolDef) => (t.scale ? `${t.id}-${t.scale}` : t.id);
 const VERSION_LABEL: Record<RetouchTool, string> = {
+  refocus: 'Refocused',
   sharpen: 'Sharpened', denoise: 'Denoised', dust: 'Dust cleaned', spots: 'Spots removed', fringe: 'Fringing fixed',
   tones: 'Tones recovered', straighten: 'Straightened', restore: 'Restored', fix: 'Fixed', mask: 'Painted fix',
   upscale: 'Upscaled', print: 'Print ready', background: 'No background',
@@ -92,7 +95,7 @@ export default function RetouchPhoto() {
   const [jobs, setJobs] = useState<RetouchJob[]>([]);
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [selected, setSelected] = useState<string>('original');
-  const [toolId, setToolId] = useState<string>('sharpen');
+  const [toolId, setToolId] = useState<string>('refocus');
   const [note, setNote] = useState('');
   const [service, setService] = useState(remember('service'));
   const [model, setModel] = useState(remember('model'));
@@ -103,6 +106,9 @@ export default function RetouchPhoto() {
   const [printSizes, setPrintSizes] = useState<PrintSize[]>([]);
   const [printSize, setPrintSize] = useState(remember('printSize') || 'A3');
   const [advice, setAdvice] = useState<{ busy: boolean; data: RetouchAdvice | null; error: string; for: string }>({ busy: false, data: null, error: '', for: '' });
+  const [refocusState, setRefocusState] = useState<RefocusStatus | null>(null);
+  const [blur, setBlur] = useState(['normal', 'slight', 'strong'].includes(remember('blur')) ? remember('blur') : 'normal');
+  const [strength, setStrength] = useState(Number(remember('strength')) || 100);
   const known = useRef<Map<string, RetouchJob['status']>>(new Map());
   const { feedback, setFeedback } = useApp();
 
@@ -110,6 +116,13 @@ export default function RetouchPhoto() {
   useEffect(() => { load(); }, [load]);
   useEffect(() => { api.get<ImageService[]>('/api/retouch/services').then(setServices).catch((e) => setNotice(e.message)); }, []);
   useEffect(() => { api.get<PrintSize[]>('/api/retouch/print-sizes').then(setPrintSizes).catch(() => {}); }, []);
+  const loadRefocus = useCallback(() => api.get<RefocusStatus>('/api/retouch/refocus').then(setRefocusState).catch(() => {}), []);
+  useEffect(() => { loadRefocus(); }, [loadRefocus]);
+  useEffect(() => {
+    if (!refocusState?.setup.running) return;
+    const t = setInterval(loadRefocus, 2000);
+    return () => clearInterval(t);
+  }, [refocusState?.setup.running, loadRefocus]);
 
   // Jobs run on the server; while any is running for this photo, check every two seconds.
   const pollJobs = useCallback(async () => {
@@ -167,8 +180,15 @@ export default function RetouchPhoto() {
   const myJobs = jobs.filter((j) => j.status === 'running' || (j.status === 'failed' && !dismissed.includes(j.id)));
 
   const isPrint = tool.id === 'print';
+  const isLocal = !!tool.local;
+  const refocusReady = !!refocusState?.ready;
+  const needsSetup = isLocal && !refocusReady;
+  const setupRefocus = async () => {
+    try { setRefocusState(await api.post<RefocusStatus>('/api/retouch/refocus/setup')); } catch (e) { setNotice((e as Error).message); }
+  };
   const price = (() => {
     if (isPrint) return '';
+    if (isLocal) return 'free';
     if (!svc) return '';
     if (svc.kind === 'codex') return 'ChatGPT plan';
     if (tool.id === 'upscale') return formatUsd(svc.upscalePrice?.[tool.scale || 2] ?? null);
@@ -187,10 +207,12 @@ export default function RetouchPhoto() {
       if (!canvas?.width) { setNotice('The picture is still loading.'); return; }
       mask = maskPng(strokes, canvas.width, canvas.height);
     }
-    if (!svc && !isPrint) { setNotice('No image service is ready for this fix. Set one up in Settings → Image Services.'); return; }
+    if (needsSetup) { setNotice('Set up Refocus first.'); return; }
+    if (!svc && !isPrint && !isLocal) { setNotice('No image service is ready for this fix. Set one up in Settings → Image Services.'); return; }
     try {
       const j = await api.post<RetouchJob>('/api/retouch/jobs', {
-        photoId: photo.id, versionId: version?.id || null, tool: tool.id, scale: tool.scale, service: isPrint ? 'auto' : svc!.id,
+        photoId: photo.id, versionId: version?.id || null, tool: tool.id, scale: tool.scale, service: isLocal ? 'local' : isPrint ? 'auto' : svc!.id,
+        blur: isLocal ? blur : undefined, strength: isLocal ? strength / 100 : undefined,
         model: tool.model ? chosenModel?.id : undefined, note: tool.note ? note.trim() : '', mask, printSize: isPrint ? printSize : undefined,
       });
       known.current.set(j.id, 'running');
@@ -326,6 +348,35 @@ export default function RetouchPhoto() {
                     onChange={(v) => { setPrintSize(v); remember('printSize', v); }} ariaLabel="Print size" />
                 </div>
               )}
+              {isLocal && refocusReady && (
+                <>
+                  <div className="rt-field">
+                    <span className="form-label regular">How soft is it?</span>
+                    <Select value={blur} size="h40" primaryText
+                      options={[
+                        { value: 'normal', label: 'Normal · a small miss (start here)' },
+                        { value: 'slight', label: 'Slight · a hair off' },
+                        { value: 'strong', label: 'Strong · clearly soft' },
+                      ]}
+                      onChange={(v) => { setBlur(v); remember('blur', v); }} ariaLabel="Blur size" />
+                  </div>
+                  <div className="rt-maskbar">
+                    <label className="form-label regular" htmlFor="rt-strength">Strength</label>
+                    <input id="rt-strength" type="range" min={25} max={150} step={5} value={strength} onChange={(e) => { setStrength(Number(e.target.value)); remember('strength', e.target.value); }} />
+                    <span className="sheet-meta">{strength}%</span>
+                  </div>
+                </>
+              )}
+              {needsSetup && refocusState && (
+                <div className="rt-field">
+                  <p className="help">
+                    {refocusState.setup.running ? `Setting up Refocus: ${refocusState.setup.step}…`
+                      : `Refocus needs a one-time setup: the model (${refocusState.downloadMb} MB, from its authors' GitHub) and PyTorch${refocusState.python ? ' (already installed)' : ' (about 400 MB)'}. After that it works offline.`}
+                  </p>
+                  {refocusState.setup.error && <div className="form-error" role="alert">{refocusState.setup.error}</div>}
+                  {!refocusState.setup.running && <button type="button" className="btn secondary small" style={{ padding: '0 14px', alignSelf: 'flex-start' }} onClick={setupRefocus}>Set up Refocus</button>}
+                </div>
+              )}
               {tool.id === 'mask' && (
                 <div className="rt-maskbar">
                   <label className="form-label regular" htmlFor="rt-brush">Brush</label>
@@ -340,7 +391,7 @@ export default function RetouchPhoto() {
                   <textarea id="rt-note" className="textarea" rows={3} value={note} placeholder={tool.note.placeholder} onChange={(e) => setNote(e.target.value)} />
                 </div>
               )}
-              {!isPrint && <div className="rt-field">
+              {!isPrint && !isLocal && <div className="rt-field">
                 <span className="form-label regular">Service</span>
                 <Select value={svc?.id || null} size="h40" primaryText placeholder={services ? 'No service ready' : 'Loading…'}
                   options={usable.map((s) => ({ value: s.id, label: s.name }))}
@@ -354,13 +405,13 @@ export default function RetouchPhoto() {
                     onChange={(v) => { setModel(v); remember('model', v); }} ariaLabel="Model" />
                 </div>
               )}
-              {services && !usable.length && !isPrint && (
+              {services && !usable.length && !isPrint && !isLocal && (
                 <p className="help">
                   {tool.id === 'mask' || tool.id === 'upscale' || tool.id === 'background' ? `${tool.label} uses Venice. ` : ''}
                   Set up an image service in <a href="/settings/image-services" onClick={(e) => { e.preventDefault(); navigate('/settings/image-services'); }}>Settings → Image Services</a>.
                 </p>
               )}
-              <button type="button" className="btn full" onClick={start} disabled={(!svc && !isPrint) || photo.missing}>
+              <button type="button" className="btn full" onClick={start} disabled={(!svc && !isPrint && !isLocal) || needsSetup || photo.missing}>
                 {tool.label}{price ? ` · ${price}` : ''}
               </button>
               <p className="help">Works on: {sourceLabel}. The result is a new version; nothing is overwritten.</p>
@@ -398,7 +449,7 @@ export default function RetouchPhoto() {
               <div className="rt-sec">
                 <h3 className="rt-sec-title">Working</h3>
                 {myJobs.map((j) => j.status === 'running' ? (
-                  <div key={j.id} className="rt-job"><span className="rt-spin" aria-hidden="true" /><span>{j.label} · {j.model || j.service}</span>
+                  <div key={j.id} className="rt-job"><span className="rt-spin" aria-hidden="true" /><span>{j.label} · {j.model || (j.service === 'local' ? 'this Mac' : j.service)}</span>
                     <button type="button" className="btn secondary small" style={{ padding: '0 12px' }} onClick={() => cancel(j)}>Stop</button></div>
                 ) : (
                   <div key={j.id} className="rt-job failed" role="alert"><span>{j.label} failed: {j.error?.message || 'unknown error'}</span>

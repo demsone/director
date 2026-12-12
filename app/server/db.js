@@ -79,6 +79,18 @@ CREATE TABLE IF NOT EXISTS messages (
   position INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS responses (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  source_ids TEXT NOT NULL DEFAULT '[]',
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -117,6 +129,22 @@ export const DEFAULT_SETTINGS = {
     'No padding and no compliments. Short, specific, honest.',
   ].join('\n'),
 };
+
+/** Records one model answer so models can be compared later; returns what the client shows. */
+export function logResponse({ kind, sourceIds = [], text, model, effort = '', inputTokens = null, outputTokens = null, costUsd = 0 }) {
+  const id = newId();
+  const createdAt = now();
+  db.prepare(`INSERT INTO responses (id, kind, model, effort, input_tokens, output_tokens, cost_usd, source_ids, text, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, kind || '', model, effort, inputTokens, outputTokens, costUsd, JSON.stringify(sourceIds), text, createdAt);
+  return { id, model, effort, inputTokens, outputTokens, costUsd, createdAt };
+}
+
+export function listResponses(limit = 100) {
+  return db.prepare('SELECT * FROM responses ORDER BY created_at DESC LIMIT ?').all(limit).map((r) => ({
+    id: r.id, kind: r.kind, model: r.model, effort: r.effort, inputTokens: r.input_tokens, outputTokens: r.output_tokens,
+    costUsd: r.cost_usd, sourceIds: safeJson(r.source_ids, []), text: r.text, createdAt: r.created_at,
+  }));
+}
 
 export function getSettings() {
   const rows = db.prepare('SELECT key, value FROM settings').all();
