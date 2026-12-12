@@ -18,6 +18,16 @@ const [appPath] = await packager({
   overwrite: true,
   prune: true,
   asar: false,
+  // Director can open photos (Lightroom's Edit In, Finder's Open With) without becoming the default
+  // app for any of them.
+  extendInfo: {
+    CFBundleDocumentTypes: [{
+      CFBundleTypeName: 'Photo',
+      CFBundleTypeRole: 'Editor',
+      LSHandlerRank: 'Alternate',
+      LSItemContentTypes: ['public.tiff', 'public.jpeg', 'public.png', 'public.heic', 'public.camera-raw-image', 'com.adobe.raw-image', 'com.nikon.raw-image'],
+    }],
+  },
   // Only the server, the built interface and the desktop entry are shipped.
   ignore: [/^\/src($|\/)/, /^\/public($|\/)/, /^\/release($|\/)/, /^\/build\/(?!icon\.icns)/, /^\/index\.html$/,
     /^\/tsconfig\.json$/, /^\/vite\.config\.ts$/, /^\/data($|\/)/, /\.DS_Store$/],

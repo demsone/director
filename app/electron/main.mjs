@@ -1,5 +1,5 @@
 // Director desktop app: a native window around the same app the web version serves.
-import { app, BrowserWindow, shell, nativeTheme } from 'electron';
+import { app, BrowserWindow, Menu, shell, nativeTheme } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,6 +14,28 @@ if (!app.requestSingleInstanceLock()) app.quit();
 
 let win = null;
 let baseUrl = HOST;
+let serverReady = false;
+const pendingFiles = [];
+
+// Files opened with Director (Lightroom: Photo → Edit In → Director, or Finder → Open With) open in
+// Retouch. A file can arrive before Director has started; it waits until the server is up.
+async function openInRetouch(file) {
+  if (!serverReady) { pendingFiles.push(file); return; }
+  try {
+    const res = await fetch(`${baseUrl}/api/retouch/open`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: file }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `could not open ${file}`);
+    const url = `${baseUrl}/retouch/${data.id}`;
+    if (!win) createWindow(url); else { win.loadURL(url); if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+    app.focus({ steal: true });
+  } catch (e) {
+    const { dialog } = await import('electron');
+    dialog.showErrorBox('Director could not open the photo', String(e.message || e));
+  }
+}
+app.on('open-file', (event, file) => { event.preventDefault(); openInRetouch(file); });
 
 async function alreadyRunning() {
   try {
@@ -38,7 +60,7 @@ async function ensureServer() {
   }
 }
 
-function createWindow() {
+function createWindow(url = baseUrl) {
   win = new BrowserWindow({
     width: 1512,
     height: 980,
@@ -50,6 +72,8 @@ function createWindow() {
     webPreferences: { contextIsolation: true, sandbox: true },
   });
   win.once('ready-to-show', () => win.show());
+  // Pinch and ⌘+/⌘−/⌘0 belong to the photo viewer, not to zooming the whole window.
+  win.webContents.setVisualZoomLevelLimits(1, 1);
   // Links to other sites open in the normal browser, not inside Director.
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
@@ -58,7 +82,7 @@ function createWindow() {
   win.webContents.on('will-navigate', (e, url) => {
     if (!url.startsWith(baseUrl)) { e.preventDefault(); shell.openExternal(url); }
   });
-  win.loadURL(baseUrl);
+  win.loadURL(url);
   // Test hook: DIRECTOR_CAPTURE=/path.png saves a screenshot of the window once loaded.
   if (process.env.DIRECTOR_CAPTURE) {
     win.webContents.once('did-finish-load', () => setTimeout(async () => {
@@ -73,7 +97,20 @@ app.on('second-instance', () => {
   if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
 });
 
+// The standard menus, without View → Zoom In / Zoom Out / Actual Size, whose shortcuts
+// (⌘+ ⌘− ⌘0) Retouch uses to zoom the photo.
+function setMenu() {
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { role: 'fileMenu' },
+    { role: 'editMenu' },
+    { label: 'View', submenu: [{ role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
+    { role: 'windowMenu' },
+  ]));
+}
+
 app.whenReady().then(async () => {
+  setMenu();
   try {
     await ensureServer();
   } catch (e) {
@@ -82,7 +119,12 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
-  createWindow();
+  serverReady = true;
+  if (pendingFiles.length) {
+    // Opened by Lightroom (or Finder) with a file: go straight to it.
+    for (const f of pendingFiles.splice(0)) await openInRetouch(f);
+    if (!win) createWindow();
+  } else createWindow();
   app.on('activate', () => { if (!win) createWindow(); });
 });
 

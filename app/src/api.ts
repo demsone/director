@@ -84,6 +84,114 @@ export interface Settings {
   customInstructions: string;
   theme: string;
   accent: string;
+  shopFolder: string;
+  shopContextFile: string;
+  shopBrief: string;
+}
+
+export type Verdict = 'pick' | 'maybe' | 'reject';
+export type Decision = 'pending' | 'selected' | 'declined';
+export type SheetStatus = 'open' | 'reviewed' | 'approved';
+
+export interface Fix { text: string; done: boolean }
+
+export interface ReviewPick {
+  reviewId: string;
+  imageId: string;
+  verdict: Verdict;
+  reason: string;
+  collectionFit: string;
+  fixes: Fix[];
+  maxPrintSize: string;
+  paper: string;
+}
+
+export interface SheetReview {
+  id: string;
+  agent: string;
+  model: string;
+  summary: string;
+  createdAt: string;
+  picks: ReviewPick[];
+}
+
+export interface SheetImage {
+  id: string;
+  fileId: string;
+  filename: string;
+  path: string;
+  fileKey: string;
+  position: number;
+  decision: Decision;
+  note: string;
+  recheck: boolean;
+  recheckNote: string;
+  copiedTo: string | null;
+  missing: boolean;
+}
+
+export interface ImageCheck {
+  id: string;
+  imageId: string;
+  agent: string;
+  verdict: 'ready' | 'needs_work';
+  notes: string;
+  createdAt: string;
+}
+
+export interface Sheet {
+  id: string;
+  title: string;
+  collection: string;
+  collectionPath: string;
+  folderPath: string;
+  brief: string;
+  approvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  status: SheetStatus;
+  photoCount: number;
+  selectedCount: number;
+  declinedCount: number;
+  recheckCount: number;
+  reviewCount: number;
+  lastReviewAt: string | null;
+  coverFileId: string | null;
+  images?: SheetImage[];
+  reviews?: SheetReview[];
+  checks?: ImageCheck[];
+  scan?: { added: number; failed: string[] };
+  approval?: { selected: number; copied: string[]; skipped: string[] };
+}
+
+export interface HistoryEntry {
+  type: 'note' | 'review' | 'check' | 'decision';
+  source: string;
+  date: string;
+  kind: string;
+  title?: string | null;
+  verdict?: string | null;
+  text: string;
+  fixes?: Fix[];
+  maxPrintSize?: string;
+  paper?: string;
+}
+
+export interface ShopInfo {
+  folder: string;
+  ok: boolean;
+  collections: { name: string; path: string; selects: string[] }[];
+  brief: string;
+  context: string;
+  contextFile: string | null;
+}
+
+export interface AgentToken {
+  id: string;
+  name: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
 }
 
 export interface Status {
@@ -183,8 +291,24 @@ export interface StreamHandlers {
   signal?: AbortSignal;
 }
 
-/** POSTs to an SSE endpoint and resolves with the final text and model. */
-export async function streamRequest(url: string, body: unknown, h: StreamHandlers = {}): Promise<{ text: string; model: string }> {
+export interface ResponseUsage {
+  id: string;
+  model: string;
+  effort: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number;
+  createdAt: string;
+}
+
+export interface LoggedResponse extends ResponseUsage {
+  kind: string;
+  sourceIds: string[];
+  text: string;
+}
+
+/** POSTs to an SSE endpoint and resolves with the final text, model and usage. */
+export async function streamRequest(url: string, body: unknown, h: StreamHandlers = {}): Promise<{ text: string; model: string; usage?: ResponseUsage }> {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -198,7 +322,7 @@ export async function streamRequest(url: string, body: unknown, h: StreamHandler
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let result: { text: string; model: string } | null = null;
+  let result: { text: string; model: string; usage?: ResponseUsage } | null = null;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -212,7 +336,7 @@ export async function streamRequest(url: string, body: unknown, h: StreamHandler
       if (msg.error) throw new Error(msg.error);
       if (msg.delta) h.onDelta?.(msg.delta);
       if (msg.reasoning) h.onReasoning?.(msg.reasoning);
-      if (msg.done) result = { text: msg.text, model: msg.model };
+      if (msg.done) result = { text: msg.text, model: msg.model, usage: msg.usage };
     }
   }
   if (!result) throw new Error('The response ended unexpectedly.');
@@ -236,4 +360,100 @@ export function formatBytes(n: number) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+// ---------- Retouch (darkroom fixes with AI image services) ----------
+export type RetouchTool = 'refocus' | 'sharpen' | 'denoise' | 'dust' | 'spots' | 'fringe' | 'tones' | 'straighten' | 'restore'
+  | 'fix' | 'mask' | 'upscale' | 'print' | 'background';
+
+export interface RetouchAdvice {
+  model: string;
+  summary: string;
+  suggestions: { tool: RetouchTool; reason: string; note: string }[];
+}
+
+export interface PrintSize { id: string; label: string; pixels: number }
+
+export interface RefocusStatus {
+  ready: boolean;
+  python: boolean;
+  weights: boolean;
+  setup: { running: boolean; step: string; error: string };
+  dir: string;
+  downloadMb: number;
+}
+
+export interface RetouchVersion {
+  id: string;
+  photoId: string;
+  parentId: string | null;
+  fileId: string;
+  path: string;
+  tool: RetouchTool;
+  service: string;
+  model: string;
+  note: string;
+  prompt: string;
+  costUsd: number | null;
+  serviceSize: string;
+  savedSize: string;
+  savedTo: string | null;
+  createdAt: string;
+  missing: boolean;
+}
+
+export interface RetouchPhoto {
+  id: string;
+  fileId: string;
+  path: string;
+  filename: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  missing: boolean;
+  /** Opened from Lightroom (Edit In): the file Send back replaces. */
+  returnPath: string | null;
+  returnedAt: string | null;
+  versionCount: number;
+  latestFileId: string | null;
+  versions?: RetouchVersion[];
+}
+
+export interface RetouchJob {
+  id: string;
+  photoId: string;
+  tool: RetouchTool;
+  service: string;
+  model: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  label: string;
+  startedAt: string;
+  finishedAt: string | null;
+  error: { code: string; message: string } | null;
+  versionId: string | null;
+}
+
+export interface ImageServiceModel { id: string; name: string; price: number | null; included?: boolean }
+
+export interface ImageService {
+  id: string;
+  name: string;
+  kind: 'venice' | 'codex' | 'custom';
+  tools: RetouchTool[];
+  models: ImageServiceModel[];
+  defaultModel?: string;
+  error: string | null;
+  upscalePrice?: { 2: number | null; 4: number | null };
+}
+
+export interface ImageServiceSettings {
+  venice: { configured: boolean; keyHint: string; safeMode: boolean };
+  codex: { found: boolean; path: string; model: string; models: { id: string; name: string }[] };
+  custom: { id: string; name: string; baseUrl: string; models: string[]; configured: boolean; keyHint: string }[];
+  miseAvailable: boolean;
+}
+
+export function formatUsd(n: number | null | undefined) {
+  if (n == null) return '';
+  return n < 0.1 ? `$${n.toFixed(3).replace(/0$/, '')}` : `$${n.toFixed(2)}`;
 }

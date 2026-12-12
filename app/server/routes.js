@@ -5,8 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   db, now, newId, FILES_DIR, DATA_DIR, DB_PATH, getSettings, saveSettings, mapPrompt, mapProject, mapFile,
-  getRecord, hydrateRecord, writeRecordChildren, transaction,
+  getRecord, hydrateRecord, writeRecordChildren, transaction, listResponses,
 } from './db.js';
+import { CODEX_MODELS, codexProfile } from './imaging/codex.js';
 import {
   listModels, resolveModel, providerName, normaliseEndpoint, buildSystemPrompt, imagePart, streamCompletion,
   completeJson, friendlyError,
@@ -21,15 +22,22 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 api.get('/settings', (req, res) => res.json(getSettings()));
 api.patch('/settings', (req, res) => res.json(saveSettings(req.body || {})));
 
+api.get('/chatgpt/models', (req, res) => res.json({ models: CODEX_MODELS.map(({ id, name }) => ({ id, name })) }));
+api.get('/responses', (req, res) => res.json({ responses: listResponses(Math.min(Number(req.query.limit) || 100, 500)) }));
+
 api.get('/status', wrap(async (req, res) => {
   const s = getSettings();
   const provider = providerName(s.endpoint);
+  if (codexProfile(s.feedbackModel)) {
+    const local = await listModels(s.endpoint).catch(() => []);
+    return res.json({ online: true, provider: 'ChatGPT', model: s.feedbackModel, models: [...local, ...CODEX_MODELS.map((m) => m.id)], endpoint: normaliseEndpoint(s.endpoint) });
+  }
   try {
     const models = await listModels(s.endpoint);
     const model = s.feedbackModel || models[0] || '';
-    res.json({ online: true, provider, model, models, endpoint: normaliseEndpoint(s.endpoint) });
+    res.json({ online: true, provider, model, models: [...models, ...CODEX_MODELS.map((m) => m.id)], endpoint: normaliseEndpoint(s.endpoint) });
   } catch (e) {
-    res.json({ online: false, provider, model: s.feedbackModel, models: [], endpoint: normaliseEndpoint(s.endpoint), error: friendlyError(e) });
+    res.json({ online: false, provider, model: s.feedbackModel, models: CODEX_MODELS.map((m) => m.id), endpoint: normaliseEndpoint(s.endpoint), error: friendlyError(e) });
   }
 }));
 
@@ -47,7 +55,7 @@ api.post('/models/test', wrap(async (req, res) => {
   const started = Date.now();
   try {
     const models = await listModels(endpoint);
-    const missing = wanted.filter((m) => m && !models.includes(m));
+    const missing = wanted.filter((m) => m && !codexProfile(m) && !models.includes(m));
     res.json({
       ok: missing.length === 0,
       provider: providerName(endpoint),
@@ -345,7 +353,7 @@ api.post('/generate/feedback', wrap(async (req, res) => {
   } catch (e) {
     return res.status(502).json({ error: friendlyError(e) });
   }
-  await streamCompletion(res, { endpoint: s.endpoint, model: resolved, messages });
+  await streamCompletion(res, { settings: s, model: resolved, messages, kind: 'feedback', sourceIds });
 }));
 
 const compareSchema = (n) => ({
@@ -410,9 +418,11 @@ api.post('/generate/compare', wrap(async (req, res) => {
       content.push({ type: 'text', text: `Source ${i + 1}:` });
       content.push(imagePart(id));
     });
-    const text = await completeJson({
-      endpoint: s.endpoint,
+    const { text, usage } = await completeJson({
+      settings: s,
       model: resolved,
+      kind: 'compare',
+      sourceIds,
       schema: compareSchema(n),
       messages: [
         { role: 'system', content: buildSystemPrompt(s, { systemNote }) },
@@ -421,7 +431,7 @@ api.post('/generate/compare', wrap(async (req, res) => {
     });
     const parsed = parseComparison(text, n);
     if (!parsed.firstRead) throw new Error('The model returned an empty response.');
-    res.json({ ...parsed, model: resolved });
+    res.json({ ...parsed, model: resolved, usage });
   } catch (e) {
     res.status(502).json({ error: friendlyError(e) });
   }
@@ -453,7 +463,7 @@ api.post('/chat', wrap(async (req, res) => {
   } catch (e) {
     return res.status(502).json({ error: friendlyError(e) });
   }
-  await streamCompletion(res, { endpoint: s.endpoint, model: resolved, messages: convo });
+  await streamCompletion(res, { settings: s, model: resolved, messages: convo, kind: 'chat', sourceIds: ids });
 }));
 
 api.use((err, req, res, next) => {
