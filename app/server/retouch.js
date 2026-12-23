@@ -3,32 +3,21 @@
 // only what was asked. Originals are linked in place and never changed; each fix is a new version
 // saved in Director's data folder, which can be saved next to the original (never overwriting).
 //
-// Image services and their keys live in providers.json in Director's data folder (readable by this
-// user only). They are never sent to the window: it only sees whether a key is saved.
+// The fixes, prompts and image services live in the Retouch Engine, shared with the other apps.
 import express from 'express';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import engine from './engine-client.cjs';
 import { db, now, newId, DATA_DIR, FILES_DIR, transaction, getSettings } from './db.js';
 import { resolveModel, imagePart, completeJson, friendlyError } from './llm.js';
 import { linkFile } from './routes.js';
-import { veniceClient, priceOf, ServiceError } from './imaging/venice.js';
-import { codexClient, findCodex, CODEX_MODELS, codexProfile } from './imaging/codex.js';
-import { customClient } from './imaging/custom.js';
-import { pixelSize } from './imaging/match-size.js';
-import { finishPicture, SRGB } from './imaging/finish.js';
-import { refocus, refocusStatus, startRefocusSetup, BLUR_SIZES } from './imaging/refocus.js';
 
 const run = promisify(execFile);
 export const RETOUCH_DIR = path.join(DATA_DIR, 'retouch');
-const PROVIDERS_FILE = path.join(DATA_DIR, 'providers.json');
-const MISE_PROVIDERS_FILE = path.join(os.homedir(), 'Library', 'Application Support', 'MISE', 'providers.json');
-const MODEL_CACHE_MS = 10 * 60 * 1000;
-const MAX_JOBS_KEPT = 60;
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS retouch_photos (
@@ -64,215 +53,6 @@ CREATE INDEX IF NOT EXISTS retouch_versions_photo ON retouch_versions(photo_id, 
 for (const col of ['return_path', 'returned_at']) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('retouch_photos') WHERE name = ?").get(col)) db.exec(`ALTER TABLE retouch_photos ADD COLUMN ${col} TEXT`);
 }
-
-// ---------------------------------------------------------------- the fixes
-export const TOOLS = {
-  refocus: { label: 'Refocus', working: 'Refocusing on this Mac', sameSize: false, suffix: 'refocused' },
-  sharpen: { label: 'Sharpen', working: 'Sharpening', sameSize: true, suffix: 'sharpened' },
-  denoise: { label: 'Denoise', working: 'Denoising', sameSize: true, suffix: 'denoised' },
-  dust: { label: 'Dust & Scratches', working: 'Cleaning dust and scratches', sameSize: true, suffix: 'cleaned' },
-  spots: { label: 'Remove Sensor Spots', working: 'Removing sensor spots', sameSize: true, suffix: 'spotted' },
-  fringe: { label: 'Fix Fringing', working: 'Fixing fringing', sameSize: true, suffix: 'defringed' },
-  tones: { label: 'Recover Highlights / Shadows', working: 'Recovering highlights and shadows', sameSize: true, suffix: 'recovered' },
-  straighten: { label: 'Straighten / Perspective', working: 'Straightening', sameSize: true, suffix: 'straightened' },
-  restore: { label: 'Restore Old Photo', working: 'Restoring', sameSize: true, suffix: 'restored' },
-  fix: { label: 'Fix', working: 'Fixing', sameSize: true, suffix: 'fixed' },
-  mask: { label: 'Fix painted area', working: 'Fixing the painted area', sameSize: true, suffix: 'fixed-area' },
-  upscale: { label: 'Upscale', working: 'Upscaling', sameSize: false },
-  print: { label: 'Print Ready', working: 'Making it print ready', sameSize: false },
-  background: { label: 'Remove background', working: 'Removing the background', sameSize: false, suffix: 'no-background' },
-};
-// Tools that are a fixed instruction, like Sharpen. Any edit service can run them.
-const PRESET_TOOLS = ['sharpen', 'denoise', 'dust', 'spots', 'fringe', 'tones', 'straighten', 'restore'];
-export const PROMPT_TOOLS = [...PRESET_TOOLS, 'fix'];
-const VENICE_ONLY = ['mask', 'upscale', 'background'];
-
-// Print sizes: the long side in inches, printed at 300 pixels per inch.
-export const PRINT_SIZES = {
-  '8x10': { label: '8×10 in', inches: 10 },
-  'A4': { label: 'A4', inches: 11.69 },
-  '11x14': { label: '11×14 in', inches: 14 },
-  'A3': { label: 'A3', inches: 16.54 },
-  'A2': { label: 'A2', inches: 23.39 },
-  'A1': { label: 'A1', inches: 33.11 },
-};
-const PPI = 300;
-
-// Sharpen: an AI restoration of a soft or blurred photograph, not a sharpening filter.
-export const SHARPEN_PROMPT = 'This is a real photograph that is very slightly out of focus (the focus ring was turned a fraction too far). Your only job is to remove that slight focus blur, the way a perfect deconvolution would: the same pixels, a little crisper. This is NOT a retouch, beauty edit or re-render.\n\n'
-  + 'THE FACE AND EYES ARE LOCKED. Do not redraw, reshape, enlarge, brighten, recolour, whiten or "fix" the eyes, irises, pupils, eyelids, lashes, brows, gaze direction, catchlights, makeup, lips, nose, skin or face shape. Do not change the expression. If in doubt, leave the face as it is; a slightly soft eye is far better than a different eye. Do not smooth or retouch skin; keep every pore, mark and hair.\n\n'
-  + 'Keep everything else exactly as it is: the framing and crop, the composition, every subject and object, the exact colours, white balance, saturation, contrast and brightness (do not add contrast or saturation), the light and shadows, the background blur and the mood. Fabric patterns, text, tiles and other repeating detail must keep their exact shape, spacing and colour: never invent a new pattern. Do not add, remove, restyle or move anything.\n\n'
-  + 'Sharpen gently: no halos, no ringing, no crunchy or over-sharpened texture, no plastic or painted look, no HDR look; keep the natural sensor grain. One single photograph with the same aspect ratio.';
-const KEEP = 'Keep everything else exactly as it is: the framing and crop, composition, every subject and object, expressions, colours, tones, light, shadows and mood. Do not add, remove, restyle or move anything; do not beautify, smooth skin, change faces, eyes or expressions, or invent detail the original does not suggest. Do not change contrast, saturation or white balance. One single photograph with the same aspect ratio.';
-const PRESETS = {
-  sharpen: SHARPEN_PROMPT,
-  denoise: `Remove the digital noise from this photograph (high-ISO luminance and colour noise, blotchy shadows). Keep real texture and fine detail: hair, skin pores, fabric, foliage and edges must stay crisp, not smeared or waxy. Keep a fine, natural, even grain so it still looks like a photograph. ${KEEP}`,
-  dust: `This photograph is a scan of film or a print. Remove the dust specks, hairs, lint, scratches and small blemishes that came from the film, the print or the scanner. Keep the film grain exactly as it is and do not remove anything that is really part of the scene (stars, freckles, raindrops, texture). ${KEEP}`,
-  spots: `Remove the sensor dust spots from this photograph: the soft, round, darker blobs that sit in the same place on every frame, most visible in skies, walls and other plain areas. Fill each one so it matches its surroundings, including the grain. Change nothing else. ${KEEP}`,
-  fringe: `Remove the chromatic aberration from this photograph: the purple, magenta, green or cyan fringes along high-contrast edges (branches against the sky, window frames, backlit hair, bright highlights). Make those edges neutral and clean, as the lens should have drawn them. Do not change any real colours in the scene. ${KEEP}`,
-  tones: 'Recover the highlights and shadows of this photograph, like careful darkroom dodging and burning. Bring back detail and texture in the bright areas (skies, clouds, white clothing, skin highlights) and open the deep shadows just enough to see what is in them, without lifting the blacks to grey and without the flat, haloed HDR look. Keep the overall exposure, contrast, colour, mood and the photographer\'s intent. Keep the framing, crop, composition, every subject and object exactly as they are; do not add, remove or invent anything. One single photograph with the same aspect ratio.',
-  straighten: 'Straighten this photograph: level a tilted horizon and correct converging verticals so that buildings and other upright lines stand straight, as a shift lens or a careful perspective correction would. Crop only as little as needed to remove the empty corners the correction leaves, and keep the subject and composition. Do not add, remove, restyle or move anything, and do not change colours, tones, light or mood. One single photograph with the same aspect ratio.',
-  restore: 'Restore this old photograph or scan of an old print. Repair cracks, tears, creases, stains, spots, scratches and missing corners; bring back the faded contrast and correct the colour shift of age (yellowing, magenta or cyan cast) so it looks as it did when it was new. Keep it a photograph of its time: keep its grain, softness and character, keep black and white as black and white, and do not colourise, modernise or invent faces or detail that is not there. Keep the people, their faces and expressions, the framing and the composition exactly as they are. One single photograph with the same aspect ratio.',
-};
-const FIX_PROMPT = (note) => `This is a finished photograph. Make only this fix: ${note}\n\nKeep everything else exactly as it is: the framing and crop, composition, every subject and object, expressions, colours, tones, light, shadows, grain and mood. Do not add, remove, restyle or move anything that the fix does not need; do not beautify or invent detail. One single photograph with the same aspect ratio.`;
-const MASK_PROMPT = (note) => `Image 2 is a mask. Change only the area that is white in image 2; keep everything else in image 1 exactly as it is, pixel for pixel. Blend the change seamlessly, matching the surrounding light, colour and grain. Fix: ${note}`;
-
-// ---------------------------------------------------------------- image services
-const DEFAULTS = { venice: { apiKey: '', safeMode: true, includedModels: '' }, codex: { path: '', model: 'gpt-6.3-astra:medium' }, custom: [] };
-const hint = (key) => (key ? `••••${key.slice(-4)}` : '');
-const text = (v, max = 400) => String(v ?? '').trim().slice(0, max);
-
-class Services {
-  constructor() {
-    this.config = structuredClone(DEFAULTS);
-    this.cache = new Map();
-    this.codexPath = null;
-  }
-
-  async load() {
-    try {
-      const saved = JSON.parse(await fsp.readFile(PROVIDERS_FILE, 'utf8'));
-      this.config = {
-        venice: { ...DEFAULTS.venice, ...saved.venice },
-        codex: { ...DEFAULTS.codex, ...saved.codex, model: codexProfile(saved.codex?.model) ? saved.codex.model : DEFAULTS.codex.model },
-        custom: Array.isArray(saved.custom) ? saved.custom : [],
-      };
-    } catch (err) {
-      if (err.code !== 'ENOENT') console.error(`[retouch] image services settings unreadable: ${err.message}`);
-    }
-    this.codexPath = await findCodex(this.config.codex.path);
-    return this;
-  }
-
-  async save() {
-    const tmp = `${PROVIDERS_FILE}.tmp`;
-    await fsp.writeFile(tmp, JSON.stringify(this.config, null, 1), { mode: 0o600 });
-    await fsp.rename(tmp, PROVIDERS_FILE);
-  }
-
-  status() {
-    const c = this.config;
-    let mise = false;
-    try { mise = !!JSON.parse(fs.readFileSync(MISE_PROVIDERS_FILE, 'utf8')).venice?.apiKey; } catch { /* no MISE here */ }
-    return {
-      venice: { configured: !!c.venice.apiKey, keyHint: hint(c.venice.apiKey), safeMode: c.venice.safeMode !== false },
-      codex: { found: !!this.codexPath, path: this.codexPath || '', model: c.codex.model, models: CODEX_MODELS },
-      custom: c.custom.map((s) => ({ id: s.id, name: s.name, baseUrl: s.baseUrl, models: s.models || [], configured: !!s.baseUrl, keyHint: hint(s.apiKey) })),
-      miseAvailable: mise,
-    };
-  }
-
-  // A key is replaced only when a new one is typed; removeKey clears it.
-  async update(patch = {}) {
-    const c = this.config;
-    if (patch.venice) {
-      if (typeof patch.venice.apiKey === 'string' && patch.venice.apiKey.trim()) c.venice.apiKey = text(patch.venice.apiKey, 300);
-      if (patch.venice.removeKey === true) c.venice.apiKey = '';
-      if ('safeMode' in patch.venice) c.venice.safeMode = patch.venice.safeMode !== false;
-      this.cache.clear();
-    }
-    if (patch.codex) {
-      if ('model' in patch.codex) {
-        if (!CODEX_MODELS.some((m) => m.id === patch.codex.model)) throw new ServiceError('BAD_MODEL', 'ChatGPT pictures use Astra 6.3 Medium or High.', 400);
-        c.codex.model = patch.codex.model;
-      }
-      if ('path' in patch.codex) {
-        c.codex.path = text(patch.codex.path, 500);
-        this.codexPath = await findCodex(c.codex.path);
-      }
-    }
-    if (Array.isArray(patch.custom)) {
-      c.custom = patch.custom.slice(0, 8).map((s) => {
-        const old = c.custom.find((o) => o.id === s.id) || {};
-        const baseUrl = text(s.baseUrl, 300);
-        if (baseUrl && !/^https?:\/\//.test(baseUrl)) throw new ServiceError('BAD_ADDRESS', `${s.name || 'Service'}: the address must start with http:// or https://`, 400);
-        return {
-          id: /^custom-[a-z0-9]{6,}$/.test(s.id || '') ? s.id : `custom-${crypto.randomBytes(4).toString('hex')}`,
-          name: text(s.name, 60) || 'Custom service', baseUrl,
-          apiKey: s.removeKey ? '' : (typeof s.apiKey === 'string' && s.apiKey.trim() ? text(s.apiKey, 300) : old.apiKey || ''),
-          models: (Array.isArray(s.models) ? s.models : String(s.models || '').split(',')).map((m) => text(m, 120)).filter(Boolean).slice(0, 20),
-        };
-      });
-    }
-    await this.save();
-    return this.status();
-  }
-
-  // Copies MISE's image service settings on this Mac (Venice key, Codex, custom services).
-  async importMise() {
-    let saved;
-    try { saved = JSON.parse(await fsp.readFile(MISE_PROVIDERS_FILE, 'utf8')); } catch { throw new ServiceError('NO_MISE', 'MISE\'s image service settings were not found on this Mac.', 404); }
-    const c = this.config;
-    if (saved.venice?.apiKey) c.venice = { ...c.venice, apiKey: saved.venice.apiKey, safeMode: saved.venice.safeMode !== false, includedModels: saved.venice.includedModels || '' };
-    if (saved.codex) {
-      if (saved.codex.path) c.codex.path = saved.codex.path;
-      if (codexProfile(saved.codex.model)) c.codex.model = saved.codex.model;
-    }
-    if (Array.isArray(saved.custom) && saved.custom.length) c.custom = saved.custom;
-    this.cache.clear();
-    this.codexPath = await findCodex(c.codex.path);
-    await this.save();
-    return this.status();
-  }
-
-  venice() { return veniceClient({ apiKey: this.config.venice.apiKey }); }
-  codex() { return codexClient({ codexPath: this.codexPath }); }
-  custom(id) {
-    const s = this.config.custom.find((x) => x.id === id);
-    if (!s) throw new ServiceError('NO_SERVICE', 'That image service is not set up any more.', 404);
-    return customClient({ name: s.name, baseUrl: s.baseUrl, apiKey: s.apiKey });
-  }
-
-  async veniceModels(type) {
-    const hit = this.cache.get(type);
-    if (hit && Date.now() - hit.at < MODEL_CACHE_MS) return hit.data;
-    const data = await this.venice().models(type);
-    this.cache.set(type, { at: Date.now(), data });
-    return data;
-  }
-
-  // As in MISE: models Venice runs itself (privacy "private") count as included with the plan.
-  included(m) {
-    if (!m) return false;
-    const list = String(this.config.venice.includedModels || '').split(/[\s,]+/).filter(Boolean);
-    return list.length ? list.includes(m.id) : m.model_spec?.privacy === 'private';
-  }
-  priceFor(m, options) { return m && this.included(m) ? null : priceOf(m, options); }
-
-  // Services and the edit models each offers. Venice lists come from Venice itself, with prices.
-  async list() {
-    const out = [];
-    if (this.config.venice.apiKey) {
-      const entry = { id: 'venice', name: 'Venice', kind: 'venice', models: [], tools: Object.keys(TOOLS), error: null, balance: null, upscalePrice: { 2: null, 4: null } };
-      try {
-        const edit = await this.veniceModels('inpaint');
-        const shown = edit.filter((m) => !m.model_spec?.offline).map((m) => ({ id: m.id, name: m.model_spec?.name || m.id, price: this.priceFor(m, { tool: 'edit' }), included: this.included(m) }));
-        entry.models = [...shown.filter((m) => m.included), ...shown.filter((m) => !m.included)];
-        try {
-          const up = (await this.veniceModels('upscale'))[0];
-          if (up && !this.included(up)) entry.upscalePrice = { 2: priceOf(up, { tool: 'upscale', scale: 2 }) ?? 0.02, 4: priceOf(up, { tool: 'upscale', scale: 4 }) ?? 0.08 };
-        } catch { /* optional */ }
-        try { entry.balance = await this.venice().balance(); } catch { /* optional (beta endpoint) */ }
-      } catch (err) {
-        entry.error = err.message;
-      }
-      out.push(entry);
-    } else {
-      out.push({ id: 'venice', name: 'Venice', kind: 'venice', models: [], tools: [], error: 'Add your Venice API key in Settings → Image Services.' });
-    }
-    out.push({
-      id: 'codex', name: 'ChatGPT (Codex)', kind: 'codex', tools: PROMPT_TOOLS,
-      models: CODEX_MODELS.map((m) => ({ id: m.id, name: m.name, price: null })), defaultModel: this.config.codex.model,
-      error: this.codexPath ? null : 'Codex was not found on this Mac. Install Codex and sign in to ChatGPT.',
-    });
-    for (const s of this.config.custom) {
-      out.push({ id: s.id, name: s.name, kind: 'custom', tools: PROMPT_TOOLS, models: (s.models || []).map((id) => ({ id, name: id, price: null })), error: s.baseUrl ? null : 'No address set' });
-    }
-    return out;
-  }
-}
-
-export const services = await new Services().load();
 
 // ---------------------------------------------------------------- photos and versions
 function mapVersion(r) {
@@ -318,58 +98,40 @@ function removeVersionFiles(v) {
 }
 
 // ---------------------------------------------------------------- jobs
+const MAX_JOBS_KEPT = 60;
 const jobs = new Map();
+const fail = (status, message) => Object.assign(new Error(message), { status });
 
 function publicJob(j) {
   const { abort, ...rest } = j; // eslint-disable-line no-unused-vars
   return rest;
 }
 
-async function sipsJpeg(src, longest) {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'director-retouch-'));
-  const out = path.join(dir, 'in.jpg');
-  const upright = path.join(dir, 'upright.bmp');
-  // The services work in sRGB: convert to it, so they see the colours as they are. Going through
-  // BMP turns the pixels upright: a portrait NEF is stored on its side with a rotate tag, and a
-  // service that ignores the tag would otherwise see (and return) the photo sideways.
-  await run('/usr/bin/sips', ['-Z', String(longest), '-m', SRGB, '-s', 'format', 'bmp', src, '--out', upright], { timeout: 120000 });
-  await run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '95', '-e', SRGB, upright, '--out', out], { timeout: 120000 });
-  return { file: out, bytes: await fsp.readFile(out), cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
-}
-
-function startJob(input) {
+async function startJob(input) {
   const photo = getPhoto(input.photoId);
-  if (!photo) throw new ServiceError('NOT_FOUND', 'That photo is no longer in Retouch.', 404);
-  const tool = String(input.tool || '');
-  if (!TOOLS[tool]) throw new ServiceError('BAD_TOOL', 'Choose a fix.', 400);
+  if (!photo) throw fail(404, 'That photo is no longer in Retouch.');
   const source = input.versionId ? photo.versions.find((v) => v.id === input.versionId) : null;
-  if (input.versionId && !source) throw new ServiceError('NOT_FOUND', 'That version no longer exists.', 404);
+  if (input.versionId && !source) throw fail(404, 'That version no longer exists.');
   const sourcePath = source ? source.path : photo.path;
-  const sourceFileId = source ? source.fileId : photo.fileId;
-  if (!fs.existsSync(sourcePath)) throw new ServiceError('MISSING', `The ${source ? 'version' : 'original'} file is missing: ${sourcePath}`, 404);
-  const note = text(input.note, 2000);
-  if ((tool === 'fix' || tool === 'mask') && !note) throw new ServiceError('NO_NOTE', 'Say what to fix first.', 400);
-  if (tool === 'mask' && !input.mask) throw new ServiceError('NO_MASK', 'Paint over the area to fix first.', 400);
-  const service = String(input.service || '');
-  if (VENICE_ONLY.includes(tool) && service !== 'venice') throw new ServiceError('NOT_SUPPORTED', `${TOOLS[tool].label} needs Venice.`, 400);
-  if (tool === 'print' && !PRINT_SIZES[input.printSize]) throw new ServiceError('NO_SIZE', 'Choose a print size.', 400);
-  if (tool === 'refocus' && !refocusStatus().ready) throw new ServiceError('REFOCUS_NOT_SET_UP', 'Refocus is not set up yet. Use Set up Refocus first.', 400);
-  const id = newId();
-  const abort = new AbortController();
-  const scale = Number(input.scale) === 4 ? 4 : 2;
+  if (!fs.existsSync(sourcePath)) throw fail(404, `The ${source ? 'version' : 'original'} file is missing: ${sourcePath}`);
+  const { tool, note, service, model, scale, printSize, blur, strength, mask } = input;
+  const remote = await engine.startJob(
+    { tool, note, service, model, scale, printSize, blur, strength },
+    { source: { path: sourcePath, name: path.basename(sourcePath) }, mask },
+  );
   const job = {
-    id, photoId: photo.id, tool, service: tool === 'refocus' ? 'local' : service, model: input.model || '', status: 'running',
-    label: tool === 'upscale' ? `Upscaling ${scale}×` : tool === 'print' ? `Making it print ready (${PRINT_SIZES[input.printSize].label})` : TOOLS[tool].working,
-    startedAt: now(), finishedAt: null, error: null, versionId: null, abort,
+    id: newId(), photoId: photo.id, tool: remote.tool, service: remote.service, model: model || '', status: 'running',
+    label: remote.label, startedAt: now(), finishedAt: null, error: null, versionId: null, abort: new AbortController(),
   };
-  jobs.set(id, job);
+  jobs.set(job.id, job);
   // Keep the list short: drop the oldest finished jobs.
   const finished = [...jobs.values()].filter((j) => j.status !== 'running');
   for (const j of finished.slice(0, Math.max(0, jobs.size - MAX_JOBS_KEPT))) jobs.delete(j.id);
-  execute(job, { ...input, tool, note, scale, sourcePath, sourceFileId, parentId: source ? source.id : null, photo })
-    .then((v) => { job.status = 'done'; job.versionId = v.id; })
+  engine.finishJob(remote.id, { signal: job.abort.signal, onProgress: (r) => { job.label = r.label; job.service = r.service; } })
+    .then(({ job: done, bytes }) => addVersion(photo, source ? source.id : null, bytes, done.result))
+    .then((id) => { job.status = 'done'; job.versionId = id; })
     .catch((err) => {
-      job.status = abort.signal.aborted ? 'cancelled' : 'failed';
+      job.status = job.abort.signal.aborted ? 'cancelled' : 'failed';
       job.error = { code: err.code || 'FAILED', message: err.message || String(err) };
       if (job.status === 'failed') console.error(`[retouch] ${job.label} failed: ${err.message}`);
     })
@@ -377,138 +139,29 @@ function startJob(input) {
   return job;
 }
 
-// Print Ready: the exact pixel size for a print at 300 ppi, with 300 ppi written into the file.
-// The full-size source is resized on this Mac. Only when the photo is small (under about 4000 px)
-// and too small for the print is it first enlarged 2× with Venice's AI upscaler.
-const AI_UPSCALE_LIMIT = 4000;
-async function printReady(job, input, preview, temp) {
-  const size = PRINT_SIZES[input.printSize];
-  const target = Math.round(size.inches * PPI);
-  const src = await pixelSize(input.sourcePath);
-  const longest = Math.max(src.width, src.height);
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'director-print-'));
-  temp.push({ cleanup: () => fsp.rm(dir, { recursive: true, force: true }) });
-  let from = input.sourcePath; let serviceSize = ''; let costUsd = null; let model;
-  if (longest < target && longest < AI_UPSCALE_LIMIT) {
-    if (!services.config.venice.apiKey) throw new ServiceError('NEEDS_VENICE', `This photo is ${longest} px on its long side; ${size.label} at ${PPI} ppi needs ${target} px. Enlarging it with AI needs Venice: add the key in Settings → Image Services.`, 400);
-    job.service = 'venice';
-    const s = await sipsJpeg(preview, 2048); temp.push(s);
-    const up = (await services.venice().upscale({ image: s.bytes, scale: 2 })).images[0];
-    from = path.join(dir, 'upscaled.png');
-    await fsp.writeFile(from, up.bytes);
-    const u = await pixelSize(from);
-    serviceSize = `${u.width}×${u.height}`;
-    const ups = await services.veniceModels('upscale').catch(() => []);
-    costUsd = ups[0] && services.included(ups[0]) ? null : (priceOf(ups[0], { tool: 'upscale', scale: 2 }) ?? 0.02);
-    model = `${size.label} at ${PPI} ppi · AI upscale 2×`;
-  } else {
-    job.service = 'local';
-    model = `${size.label} at ${PPI} ppi${longest < target ? ' · enlarged on this Mac' : ''}`;
-  }
-  // A raw or TIFF source becomes a 16-bit TIFF; JPEG stays JPEG. 300 ppi is written into the file.
-  const done = from === input.sourcePath
-    ? await finishPicture({ file: from, sourcePath: input.sourcePath, fit: 'longest', longest: target, dpi: PPI })
-    : await finishPicture({ bytes: await fsp.readFile(from), sourcePath: input.sourcePath, fit: 'longest', longest: target, dpi: PPI });
-  return { bytes: done.bytes, ext: done.ext, serviceSize: serviceSize || done.serviceSize, savedSize: done.savedSize, model, costUsd };
-}
-
-async function execute(job, input) {
-  const { tool, note, sourcePath, sourceFileId, photo } = input;
-  const signal = job.abort.signal;
-  const stopped = () => { if (signal.aborted) throw new ServiceError('CANCELLED', 'Stopped.', 499); };
-  const preview = fs.existsSync(previewOf(sourceFileId)) ? previewOf(sourceFileId) : sourcePath;
-  const prompt = PRESETS[tool] ? (note ? `${PRESETS[tool]}\n\nAlso: ${note}` : PRESETS[tool])
-    : tool === 'fix' ? FIX_PROMPT(note)
-      : tool === 'mask' ? MASK_PROMPT(note) : '';
-  let picture; let model = input.model || ''; let costUsd = null;
-  let printed = null;
-  const temp = [];
-  try {
-    if (tool === 'refocus') {
-      const blur = BLUR_SIZES[input.blur] ? input.blur : 'normal';
-      const strength = Math.min(1.5, Math.max(0.25, Number(input.strength) || 1));
-      const base = job.label;
-      const r = await refocus({ sourcePath, strength, blur, signal, onProgress: (f) => { job.label = `${base} (${Math.round(f * 100)}%)`; } });
-      job.label = base;
-      model = `Restormer defocus · ${BLUR_SIZES[blur].label.toLowerCase()} blur · strength ${Math.round(strength * 100)}%`;
-      printed = { bytes: r.bytes, ext: r.ext, serviceSize: '', savedSize: r.savedSize, model, costUsd: null };
-    } else if (tool === 'print') {
-      printed = await printReady(job, input, preview, temp);
-      ({ model, costUsd } = printed);
-    } else if (job.service === 'venice') {
-      const v = services.venice();
-      const safeMode = services.config.venice.safeMode !== false;
-      if (tool === 'upscale') {
-        const src = await sipsJpeg(preview, input.scale === 4 ? 1024 : 2048); temp.push(src);
-        const ups = await services.veniceModels('upscale').catch(() => []);
-        picture = (await v.upscale({ image: src.bytes, scale: input.scale })).images[0];
-        model = `upscale ${input.scale}×`;
-        costUsd = ups[0] && services.included(ups[0]) ? null : (priceOf(ups[0], { tool: 'upscale', scale: input.scale }) ?? (input.scale === 4 ? 0.08 : 0.02));
-      } else if (tool === 'background') {
-        const src = await sipsJpeg(preview, 2400); temp.push(src);
-        picture = (await v.removeBackground({ image: src.bytes })).images[0];
-        model = 'background remover';
-      } else {
-        if (!model) throw new ServiceError('NO_MODEL', 'Choose a Venice model.', 400);
-        const models = await services.veniceModels('inpaint').catch(() => []);
-        costUsd = services.priceFor(models.find((m) => m.id === model), { tool: 'edit' });
-        const src = await sipsJpeg(preview, 2048); temp.push(src);
-        const images = [src.bytes];
-        if (tool === 'mask') images.push(Buffer.from(String(input.mask).replace(/^data:image\/png;base64,/, ''), 'base64'));
-        picture = (await v.edit({ model, images, prompt, safeMode })).images[0];
-      }
-    } else if (job.service === 'codex') {
-      model = codexProfile(model) ? model : services.config.codex.model;
-      const src = await sipsJpeg(preview, 2048); temp.push(src);
-      picture = (await services.codex().generate({ model: codexProfile(model).model, effort: codexProfile(model).effort, prompt, images: [src.file], signal })).images[0];
-    } else if (job.service.startsWith('custom-')) {
-      if (!model) throw new ServiceError('NO_MODEL', 'Choose a model for this service.', 400);
-      const src = await sipsJpeg(preview, 2048); temp.push(src);
-      picture = (await services.custom(job.service).edit({ model, images: [src.bytes], prompt })).images[0];
-    } else {
-      throw new ServiceError('NO_SERVICE', 'Choose an image service.', 400);
-    }
-    stopped();
-    if (!picture && !printed) throw new ServiceError('NO_IMAGE', 'The service answered without a picture.', 502);
-
-    // Darkroom fixes come back at exactly the source's pixel size and format.
-    let bytes = printed ? printed.bytes : picture.bytes;
-    let ext = printed ? printed.ext : picture.mime === 'image/jpeg' ? '.jpg' : picture.mime === 'image/webp' ? '.webp' : '.png';
-    let serviceSize = printed ? printed.serviceSize : ''; let savedSize = printed ? printed.savedSize : '';
-    // Fixes come back at exactly the source's pixel size; raw and TIFF sources as 16-bit TIFF,
-    // in the source's colour profile. Upscales keep their new size. A cut-out stays PNG (transparency).
-    if (!printed && (TOOLS[tool].sameSize || tool === 'upscale')) {
-      const m = await finishPicture({ bytes: picture.bytes, sourcePath, fit: tool === 'upscale' ? 'none' : 'match' });
-      bytes = m.bytes; ext = m.ext; serviceSize = m.serviceSize; savedSize = m.savedSize;
-    }
-    stopped();
-    const dir = path.join(RETOUCH_DIR, photo.id);
-    await fsp.mkdir(dir, { recursive: true });
-    const base = path.basename(photo.filename, path.extname(photo.filename));
-    const suffix = tool === 'upscale' ? `upscaled-${input.scale}x` : tool === 'print' ? `print-${input.printSize}` : TOOLS[tool].suffix;
-    let out = path.join(dir, `${base}-${suffix}${ext}`);
-    for (let n = 2; fs.existsSync(out); n++) out = path.join(dir, `${base}-${suffix}-${n}${ext}`);
-    await fsp.writeFile(out, bytes);
-    if (!savedSize) { const s = await pixelSize(out); savedSize = `${s.width}×${s.height}`; }
-    const file = await linkFile(out);
-    const id = newId();
-    transaction(() => {
-      db.prepare(`INSERT INTO retouch_versions (id, photo_id, parent_id, file_id, path, tool, service, model, note, prompt, cost_usd, service_size, saved_size, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, photo.id, input.parentId, file.id, out, tool, job.service, model, note, prompt, costUsd, serviceSize, savedSize, now());
-      db.prepare('UPDATE retouch_photos SET updated_at = ? WHERE id = ?').run(now(), photo.id);
-    });
-    return { id };
-  } finally {
-    for (const t of temp) await t.cleanup().catch(() => {});
-  }
+async function addVersion(photo, parentId, bytes, r) {
+  const dir = path.join(RETOUCH_DIR, photo.id);
+  await fsp.mkdir(dir, { recursive: true });
+  const base = path.basename(photo.filename, path.extname(photo.filename));
+  let out = path.join(dir, `${base}-${r.suffix}${r.ext}`);
+  for (let n = 2; fs.existsSync(out); n++) out = path.join(dir, `${base}-${r.suffix}-${n}${r.ext}`);
+  await fsp.writeFile(out, bytes);
+  const file = await linkFile(out);
+  const id = newId();
+  transaction(() => {
+    db.prepare(`INSERT INTO retouch_versions (id, photo_id, parent_id, file_id, path, tool, service, model, note, prompt, cost_usd, service_size, saved_size, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, photo.id, parentId, file.id, out, r.tool, r.service, r.model, r.note, r.prompt, r.costUsd, r.serviceSize, r.savedSize, now());
+    db.prepare('UPDATE retouch_photos SET updated_at = ? WHERE id = ?').run(now(), photo.id);
+  });
+  return id;
 }
 
 // ---------------------------------------------------------------- routes
 export const retouchApi = express.Router();
 retouchApi.use(express.json({ limit: '40mb' }));
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((err) => {
-  if (err instanceof ServiceError || err.status) return res.status(err.status || 500).json({ error: err.message, code: err.code });
+  if (err.status) return res.status(err.status || 500).json({ error: err.message, code: err.code });
   next(err);
 });
 
@@ -656,7 +309,11 @@ retouchApi.post('/retouch/photos/:id/advise', wrap(async (req, res) => {
   const v = req.body?.versionId ? p.versions.find((x) => x.id === req.body.versionId) : null;
   const fileId = v ? v.fileId : p.fileId;
   let pixels = '';
-  try { const s = await pixelSize(v ? v.path : p.path); pixels = `${s.width}×${s.height} pixels`; } catch { /* unknown */ }
+  try {
+    const { stdout } = await run('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', v ? v.path : p.path]);
+    const [width, height] = ['pixelWidth', 'pixelHeight'].map((k) => new RegExp(`${k}: (\\d+)`).exec(stdout)?.[1]);
+    if (width && height) pixels = `${width}×${height} pixels`;
+  } catch { /* unknown */ }
   const settings = getSettings();
   const schema = {
     type: 'object', additionalProperties: false, required: ['summary', 'suggestions'],
@@ -688,10 +345,10 @@ retouchApi.post('/retouch/photos/:id/advise', wrap(async (req, res) => {
   }
 }));
 
-retouchApi.get('/retouch/refocus', (req, res) => res.json(refocusStatus()));
-retouchApi.post('/retouch/refocus/setup', (req, res) => res.json(startRefocusSetup()));
+retouchApi.get('/retouch/refocus', wrap(async (req, res) => res.json(await engine.get('/refocus'))));
+retouchApi.post('/retouch/refocus/setup', wrap(async (req, res) => res.json(await engine.post('/refocus/setup'))));
 
-retouchApi.get('/retouch/print-sizes', (req, res) => res.json(Object.entries(PRINT_SIZES).map(([id, s]) => ({ id, label: s.label, pixels: Math.round(s.inches * PPI) }))));
+retouchApi.get('/retouch/print-sizes', wrap(async (req, res) => res.json((await engine.get('/tools')).printSizes)));
 
 // Full-size picture for zooming in. Browsers show JPEG, PNG and WebP as they are; anything else
 // (NEF and other raw files, TIFF, HEIC) is rendered once at full size to a JPEG kept beside the
@@ -719,15 +376,16 @@ retouchApi.get('/retouch/full/:fileId', wrap(async (req, res) => {
   fs.createReadStream(file).on('error', () => res.status(404).end()).pipe(res);
 }));
 
-retouchApi.get('/retouch/services', wrap(async (req, res) => res.json(await services.list())));
-retouchApi.get('/retouch/settings', (req, res) => res.json(services.status()));
-retouchApi.patch('/retouch/settings', wrap(async (req, res) => res.json(await services.update(req.body || {}))));
-retouchApi.post('/retouch/settings/import-mise', wrap(async (req, res) => res.json(await services.importMise())));
+const settings = (status) => ({ ...status, miseAvailable: status.available.mise });
+retouchApi.get('/retouch/services', wrap(async (req, res) => res.json(await engine.get('/services'))));
+retouchApi.get('/retouch/settings', wrap(async (req, res) => res.json(settings(await engine.get('/settings')))));
+retouchApi.patch('/retouch/settings', wrap(async (req, res) => res.json(settings(await engine.patch('/settings', req.body || {})))));
+retouchApi.post('/retouch/settings/import-mise', wrap(async (req, res) => res.json(settings(await engine.post('/settings/import', { from: 'mise' })))));
 
 retouchApi.get('/retouch/jobs', (req, res) => {
   res.json([...jobs.values()].filter((j) => !req.query.photoId || j.photoId === req.query.photoId).map(publicJob));
 });
-retouchApi.post('/retouch/jobs', wrap(async (req, res) => res.json(publicJob(startJob(req.body || {})))));
+retouchApi.post('/retouch/jobs', wrap(async (req, res) => res.json(publicJob(await startJob(req.body || {})))));
 retouchApi.post('/retouch/jobs/:id/cancel', (req, res) => {
   const j = jobs.get(req.params.id);
   if (j && j.status === 'running') j.abort.abort();

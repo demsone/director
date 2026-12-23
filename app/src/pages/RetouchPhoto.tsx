@@ -191,6 +191,7 @@ export default function RetouchPhoto() {
     if (isLocal) return 'free';
     if (!svc) return '';
     if (svc.kind === 'codex') return 'ChatGPT plan';
+    if (svc.kind === 'mac') return 'free';
     if (tool.id === 'upscale') return formatUsd(svc.upscalePrice?.[tool.scale || 2] ?? null);
     if (tool.id === 'background') return '';
     if (chosenModel?.included) return 'included';

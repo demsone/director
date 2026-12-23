@@ -438,7 +438,7 @@ export interface ImageServiceModel { id: string; name: string; price: number | n
 export interface ImageService {
   id: string;
   name: string;
-  kind: 'venice' | 'codex' | 'custom';
+  kind: 'venice' | 'codex' | 'custom' | 'mac';
   tools: RetouchTool[];
   models: ImageServiceModel[];
   defaultModel?: string;
