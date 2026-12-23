@@ -26,7 +26,7 @@ Agents can read sheets, look at photos and submit reviews or re-checks. They can
 
 ## Retouch (darkroom fixes)
 
-Retouch fixes a photograph with AI image services, built from MISE Studio's "This picture". It never regenerates the scene.
+Retouch fixes a photograph with AI image services, through the Retouch Engine (a background service shared with the other apps, which must be running). It never regenerates the scene.
 
 - **Focus & noise:** Refocus (free, on this Mac), Sharpen (AI focus restoration through a service), Denoise.
 - **Clean up:** Dust & Scratches (film scans), Sensor Spots (found automatically), Fix Fringing, Paint & Fix (paint an area, say what to do).
@@ -50,7 +50,7 @@ Retouch fixes a photograph with AI image services, built from MISE Studio's "Thi
 
 **Lightroom (Edit In):** in Lightroom Classic, Settings → External Editing → Additional External Editor: Application = Director, File Format TIFF, Colour Space ProPhoto RGB (or Adobe RGB), Bit Depth 16 bits/component, Resolution 300; save it as a preset (e.g. "Director"). Then right-click a photo → Edit In → Director, choose Edit a Copy with Lightroom Adjustments. Director opens it in Retouch; fix it, pick the version and press **Send back to Lightroom**. That replaces the `-Edit.tif` Lightroom made (Director keeps a copy of it as received), and Lightroom shows the fix stacked with your NEF.
 
-Versions live in `~/Library/Application Support/Director/retouch/`; keys in `providers.json` beside the database.
+Versions live in `~/Library/Application Support/Director/retouch/`; keys in the Retouch Engine's `providers.json`.
 
 ## Where things live
 

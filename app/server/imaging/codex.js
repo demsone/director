@@ -7,7 +7,14 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { ServiceError } from './venice.js';
+
+export class ServiceError extends Error {
+  constructor(code, message, status = 502) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
 
 export const CODEX_MODELS = [
   { id: 'gpt-6.3-astra:medium', name: 'ChatGPT Astra 6.3 Medium', model: 'gpt-6.3-astra', effort: 'medium' },

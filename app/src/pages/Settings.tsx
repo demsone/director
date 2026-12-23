@@ -491,14 +491,14 @@ function ImageServicesSection() {
     try { fromStatus(await api.patch<ImageServiceSettings>('/api/retouch/settings', body)); if (done) setMsg(done); } catch (e) { setMsg((e as Error).message); }
   };
   const importMise = async () => {
-    if (!window.confirm('Copy MISE\'s image service settings on this Mac (Venice key, Codex, other services) into Director? Director\'s current ones are replaced.')) return;
+    if (!window.confirm('Copy MISE\'s image service settings on this Mac (Venice key, Codex, other services) into the Retouch Engine? Its current ones are replaced.')) return;
     try { fromStatus(await api.post<ImageServiceSettings>('/api/retouch/settings/import-mise')); setMsg('Copied from MISE.'); } catch (e) { setMsg((e as Error).message); }
   };
   const setC = (i: number, p: Partial<CustomDraft>) => setCustom((cs) => cs.map((c, j) => (j === i ? { ...c, ...p } : c)));
 
   return (
     <div className="settings-box">
-      <Section title="Image services" desc="Used by Retouch to fix photos. Keys stay on this Mac in Director's data folder and are never shown again.">
+      <Section title="Image services" desc="Used by Retouch to fix photos. Shared by all your apps through the Retouch Engine. Keys stay on this Mac and are never shown again.">
         {s.miseAvailable && (
           <Row title="Copy from MISE" caption="MISE on this Mac already has image services set up.">
             <div><button type="button" className="btn secondary small" style={{ padding: '0 14px' }} onClick={importMise}>Copy MISE's settings</button></div>
